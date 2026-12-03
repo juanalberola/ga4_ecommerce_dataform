@@ -1,0 +1,505 @@
+config {
+  type: "incremental",
+  name: config.tables.events,
+  schema: config.schemas.events,
+  tags: config.tags.concat(["ga4_master"]),
+  description: "Tabla maestra de eventos GA4: una fila por evento, limpia, deduplicada y con el origen de tráfico por evento. Alimenta al resto del modelo; para análisis usar FCT_GA4_EVENTS.",
+  bigquery: {
+    partitionBy: "event_date",
+    clusterBy: ["property_id", "session_id"],
+    requirePartitionFilter: true
+  }
+}
+
+js {
+  const h = helpers;
+  const P = ga4_params;
+
+  // Una rama UNION ALL por propiedad del export
+  function sourceBranch(p, isIncremental) {
+    const suffixDate = "left(replace(_table_suffix, 'intraday_', ''), 8)";
+    return `
+  select
+    _table_suffix as table_suffix,   -- diagnóstico y preferencia diaria/intradía
+    '${p.propertyId}' as property_id,
+    '${p.shopName}' as shop_name,
+    *
+  from ${ref({ database: p.sourceProject, schema: p.sourceDataset, name: "events_*" })}
+  where
+    -- Filtrar por _table_suffix limita las tablas que lee BigQuery
+    cast(${suffixDate} as int64) >= ${config.startDate}
+    ${isIncremental ? `and parse_date('%Y%m%d', ${suffixDate}) >= ${h.windowStart()}` : ""}`;
+  }
+
+  const customParams = h.paramsStruct("event_params", config.customEventParams);
+  const userProps = h.paramsStruct("user_properties", config.userProperties);
+}
+
+-- Dataform no tiene insert_overwrite: en incremental se borran las
+-- particiones de la ventana y después se insertan de nuevo.
+pre_operations {
+  ${when(incremental(), h.deleteWindow(self(), "event_date"))}
+}
+
+-- =====================================================================
+-- 1. Origen: export de cada propiedad (diario + intradía)
+-- =====================================================================
+with source as (
+  ${config.properties.map((p) => sourceBranch(p, incremental())).join("\n  union all\n")}
+),
+
+-- =====================================================================
+-- 2. Campos del evento con esquema fijo (un campo nuevo en el export no
+--    cambia el esquema de la tabla) y parámetros desanidados
+-- =====================================================================
+parsed as (
+  select
+    -- Identificación
+    event_name,
+    table_suffix,
+    parse_date('%Y%m%d', event_date) as event_date,
+    -- La partición ya no se reprocesa (fuera de la ventana incremental)
+    date_diff(current_date(), parse_date('%Y%m%d', event_date), day) >= ${config.incrementalDays} as is_final,
+
+    -- Tiempos
+    struct(
+      event_timestamp,
+      timestamp_micros(event_timestamp) as event_timestamp_utc,
+      user_first_touch_timestamp,
+      timestamp_micros(user_first_touch_timestamp) as user_first_touch_timestamp_utc
+    ) as time,
+
+    -- Usuario
+    user_pseudo_id,
+    ${h.cleanUserId("user_id")} as user_id,   -- solo valores válidos (config.userIdRegex)
+    user_id as user_id_raw,                     -- valor original, para auditoría
+    is_active_user,
+
+    -- Lote (se reagrupa en el struct batch)
+    batch_event_index,
+    batch_ordering_id,
+    batch_page_id,
+
+    -- Privacidad / consentimiento
+    struct(
+      privacy_info.analytics_storage,
+      privacy_info.ads_storage,
+      privacy_info.uses_transient_token
+    ) as privacy_info,
+
+    -- Origen de tráfico recogido en el evento
+    struct(
+      collected_traffic_source.manual_campaign_id,
+      collected_traffic_source.manual_campaign_name,
+      collected_traffic_source.manual_source,
+      collected_traffic_source.manual_medium,
+      collected_traffic_source.manual_term,
+      collected_traffic_source.manual_content,
+      collected_traffic_source.manual_source_platform,
+      collected_traffic_source.manual_creative_format,
+      collected_traffic_source.manual_marketing_tactic,
+      collected_traffic_source.gclid,
+      collected_traffic_source.dclid,
+      collected_traffic_source.srsltid
+    ) as collected_traffic_source,
+
+    -- Atribución de la sesión según GA4 (último clic), tal cual la envía GA4
+    struct(
+      struct(
+        session_traffic_source_last_click.manual_campaign.campaign_id,
+        session_traffic_source_last_click.manual_campaign.campaign_name,
+        session_traffic_source_last_click.manual_campaign.source,
+        session_traffic_source_last_click.manual_campaign.medium,
+        session_traffic_source_last_click.manual_campaign.term,
+        session_traffic_source_last_click.manual_campaign.content,
+        session_traffic_source_last_click.manual_campaign.source_platform,
+        session_traffic_source_last_click.manual_campaign.creative_format,
+        session_traffic_source_last_click.manual_campaign.marketing_tactic
+      ) as manual_campaign,
+      struct(
+        session_traffic_source_last_click.google_ads_campaign.customer_id,
+        session_traffic_source_last_click.google_ads_campaign.account_name,
+        session_traffic_source_last_click.google_ads_campaign.campaign_id,
+        session_traffic_source_last_click.google_ads_campaign.campaign_name,
+        session_traffic_source_last_click.google_ads_campaign.ad_group_id,
+        session_traffic_source_last_click.google_ads_campaign.ad_group_name
+      ) as google_ads_campaign,
+      struct(
+        session_traffic_source_last_click.cross_channel_campaign.campaign_name,
+        session_traffic_source_last_click.cross_channel_campaign.campaign_id,
+        session_traffic_source_last_click.cross_channel_campaign.source,
+        session_traffic_source_last_click.cross_channel_campaign.medium,
+        session_traffic_source_last_click.cross_channel_campaign.source_platform,
+        session_traffic_source_last_click.cross_channel_campaign.default_channel_group,
+        session_traffic_source_last_click.cross_channel_campaign.primary_channel_group
+      ) as cross_channel_campaign,
+      struct(
+        session_traffic_source_last_click.sa360_campaign.campaign_id,
+        session_traffic_source_last_click.sa360_campaign.campaign_name,
+        session_traffic_source_last_click.sa360_campaign.source,
+        session_traffic_source_last_click.sa360_campaign.medium,
+        session_traffic_source_last_click.sa360_campaign.ad_group_id,
+        session_traffic_source_last_click.sa360_campaign.ad_group_name,
+        session_traffic_source_last_click.sa360_campaign.creative_format,
+        session_traffic_source_last_click.sa360_campaign.engine_account_name,
+        session_traffic_source_last_click.sa360_campaign.engine_account_type,
+        session_traffic_source_last_click.sa360_campaign.manager_account_name
+      ) as sa360_campaign,
+      struct(
+        session_traffic_source_last_click.cm360_campaign.campaign_id,
+        session_traffic_source_last_click.cm360_campaign.campaign_name,
+        session_traffic_source_last_click.cm360_campaign.source,
+        session_traffic_source_last_click.cm360_campaign.medium,
+        session_traffic_source_last_click.cm360_campaign.account_id,
+        session_traffic_source_last_click.cm360_campaign.account_name,
+        session_traffic_source_last_click.cm360_campaign.advertiser_id,
+        session_traffic_source_last_click.cm360_campaign.advertiser_name,
+        session_traffic_source_last_click.cm360_campaign.creative_id,
+        session_traffic_source_last_click.cm360_campaign.creative_format,
+        session_traffic_source_last_click.cm360_campaign.creative_name,
+        session_traffic_source_last_click.cm360_campaign.creative_type,
+        session_traffic_source_last_click.cm360_campaign.creative_type_id,
+        session_traffic_source_last_click.cm360_campaign.creative_version,
+        session_traffic_source_last_click.cm360_campaign.placement_id,
+        session_traffic_source_last_click.cm360_campaign.placement_cost_structure,
+        session_traffic_source_last_click.cm360_campaign.placement_name,
+        session_traffic_source_last_click.cm360_campaign.rendering_id,
+        session_traffic_source_last_click.cm360_campaign.site_id,
+        session_traffic_source_last_click.cm360_campaign.site_name
+      ) as cm360_campaign,
+      struct(
+        session_traffic_source_last_click.dv360_campaign.campaign_id,
+        session_traffic_source_last_click.dv360_campaign.campaign_name,
+        session_traffic_source_last_click.dv360_campaign.source,
+        session_traffic_source_last_click.dv360_campaign.medium,
+        session_traffic_source_last_click.dv360_campaign.advertiser_id,
+        session_traffic_source_last_click.dv360_campaign.advertiser_name,
+        session_traffic_source_last_click.dv360_campaign.creative_id,
+        session_traffic_source_last_click.dv360_campaign.creative_format,
+        session_traffic_source_last_click.dv360_campaign.creative_name,
+        session_traffic_source_last_click.dv360_campaign.exchange_id,
+        session_traffic_source_last_click.dv360_campaign.exchange_name,
+        session_traffic_source_last_click.dv360_campaign.insertion_order_id,
+        session_traffic_source_last_click.dv360_campaign.insertion_order_name,
+        session_traffic_source_last_click.dv360_campaign.line_item_id,
+        session_traffic_source_last_click.dv360_campaign.line_item_name,
+        session_traffic_source_last_click.dv360_campaign.partner_id,
+        session_traffic_source_last_click.dv360_campaign.partner_name
+      ) as dv360_campaign
+    ) as session_traffic_source_last_click,
+
+    -- Publisher / ecommerce / LTV
+    struct(
+      publisher.ad_format,
+      publisher.ad_revenue_in_usd,
+      publisher.ad_source_name,
+      publisher.ad_unit_id
+    ) as publisher,
+    ecommerce,
+    struct(user_ltv.revenue, user_ltv.currency) as user_ltv,
+
+    -- Dispositivo
+    struct(
+      device.category,
+      device.mobile_brand_name,
+      device.mobile_model_name,
+      device.mobile_marketing_name,
+      device.mobile_os_hardware_model,
+      device.operating_system,
+      device.operating_system_version,
+      device.vendor_id,
+      device.advertising_id,
+      device.language,
+      device.is_limited_ad_tracking,
+      device.time_zone_offset_seconds,
+      struct(
+        device.web_info.browser,
+        device.web_info.browser_version,
+        device.web_info.hostname
+      ) as web_info
+    ) as device,
+
+    -- App
+    struct(
+      app_info.id,
+      app_info.version,
+      app_info.install_store,
+      app_info.firebase_app_id,
+      app_info.install_source
+    ) as app_info,
+
+    -- Geografía
+    struct(
+      geo.continent,
+      geo.country,
+      geo.region,
+      geo.city,
+      geo.sub_continent,
+      geo.metro
+    ) as geo,
+
+    -- Origen del primer contacto del usuario (traffic_source de GA4)
+    struct(
+      traffic_source.name as campaign_name,
+      traffic_source.source,
+      traffic_source.medium
+    ) as first_user_traffic_source,
+
+    -- Generales
+    stream_id,
+    platform,
+    property_id,
+    shop_name,
+
+    -- Items con esquema fijo (item_params se mantiene como array)
+    array(
+      select struct(
+        it.item_id, it.item_name, it.item_brand, it.item_variant,
+        it.item_category, it.item_category2, it.item_category3, it.item_category4, it.item_category5,
+        it.price_in_usd, it.price, it.quantity,
+        it.item_revenue_in_usd, it.item_revenue, it.item_refund_in_usd, it.item_refund,
+        it.coupon, it.affiliation, it.location_id,
+        it.item_list_id, it.item_list_name, it.item_list_index,
+        it.promotion_id, it.promotion_name, it.creative_name, it.creative_slot,
+        it.item_params
+      )
+      from unnest(items) as it
+    ) as items,
+
+    -- Parámetros nativos de GA4 (includes/ga4_params.js)
+    ${h.paramsStruct("event_params", P.NATIVE_EVENT_PARAMS)} as event_params
+    -- Parámetros personalizados (config.customEventParams)
+    ${h.optionalColumn(customParams, "event_params_custom")}
+    -- Propiedades de usuario (config.userProperties)
+    ${h.optionalColumn(userProps, "user_properties")}
+  from source
+),
+
+-- =====================================================================
+-- 3. Limpieza: struct batch, NaN en ecommerce, transaction_id '(not set)'
+-- =====================================================================
+cleaned as (
+  select
+    * except (ecommerce, batch_event_index, batch_ordering_id, batch_page_id),
+    struct(
+      batch_event_index,
+      coalesce(batch_ordering_id, event_params.batch_ordering_id) as batch_ordering_id,
+      coalesce(batch_page_id, event_params.batch_page_id) as batch_page_id
+    ) as batch,
+    struct(
+      ecommerce.total_item_quantity,
+      if(is_nan(ecommerce.purchase_revenue_in_usd), 0, ecommerce.purchase_revenue_in_usd) as purchase_revenue_in_usd,
+      if(is_nan(ecommerce.purchase_revenue),        0, ecommerce.purchase_revenue)        as purchase_revenue,
+      if(is_nan(ecommerce.refund_value_in_usd),     0, ecommerce.refund_value_in_usd)     as refund_value_in_usd,
+      if(is_nan(ecommerce.refund_value),            0, ecommerce.refund_value)            as refund_value,
+      if(is_nan(ecommerce.shipping_value_in_usd),   0, ecommerce.shipping_value_in_usd)   as shipping_value_in_usd,
+      if(is_nan(ecommerce.shipping_value),          0, ecommerce.shipping_value)          as shipping_value,
+      if(is_nan(ecommerce.tax_value_in_usd),        0, ecommerce.tax_value_in_usd)        as tax_value_in_usd,
+      if(is_nan(ecommerce.tax_value),               0, ecommerce.tax_value)               as tax_value,
+      ecommerce.unique_items,
+      if(ecommerce.transaction_id = '(not set)', null, ecommerce.transaction_id)          as transaction_id
+    ) as ecommerce
+  from parsed
+),
+
+-- =====================================================================
+-- 4. Parámetros de URL, click ids e ID de evento determinista.
+--    Se descartan los eventos sintéticos (synthetic_bundle = 1).
+-- =====================================================================
+enriched as (
+  select
+    cleaned.*,
+    ${h.urlParamsStruct("event_params.page_location", P.URL_PARAMS)} as url_params,
+    ${config.customUrlParams.length ? `${h.urlParamsStruct("event_params.page_location", config.customUrlParams)} as url_params_custom,` : ""}
+    ${h.urlParamsStruct("event_params.page_location", P.CLICK_IDS)} as click_ids,
+
+    -- ID de evento determinista (cubre reenvíos, lotes y engagement)
+    farm_fingerprint(
+      event_name ||
+      time.event_timestamp ||
+      coalesce(user_pseudo_id, 'no') ||
+      coalesce(event_params.ga_session_id, 0) ||
+      coalesce(batch.batch_page_id, 0) ||
+      coalesce(batch.batch_ordering_id, 0) ||
+      coalesce(batch.batch_event_index, 0) ||
+      coalesce(event_params.engagement_time_msec, 0) ||
+      coalesce(stream_id, 'no') ||
+      coalesce(property_id, 'no')
+    ) as event_id
+  from cleaned
+  where event_params.synthetic_bundle is null or event_params.synthetic_bundle <> 1
+),
+
+-- =====================================================================
+-- 5. Origen de tráfico del evento (fixed_traffic_source), en minúsculas.
+--    Prioridad: collected_traffic_source > event_params > UTM de la URL.
+--    Solo el primer lote de la página (batch_ordering_id = 1) lee
+--    event_params / URL, para no repetir el origen en cada evento.
+-- =====================================================================
+traffic as (
+  select
+    * except (click_ids),
+    struct(
+      lower(coalesce(collected_traffic_source.manual_campaign_id,      if(batch.batch_ordering_id > 1, null, url_params.utm_id)))                                          as campaign_id,
+      lower(coalesce(collected_traffic_source.manual_campaign_name,    if(batch.batch_ordering_id > 1, null, coalesce(event_params.campaign, url_params.utm_campaign)))) as campaign,
+      lower(coalesce(collected_traffic_source.manual_source,           if(batch.batch_ordering_id > 1, null, coalesce(event_params.source,   url_params.utm_source))))   as source,
+      lower(coalesce(collected_traffic_source.manual_medium,           if(batch.batch_ordering_id > 1, null, coalesce(event_params.medium,   url_params.utm_medium))))   as medium,
+      lower(coalesce(collected_traffic_source.manual_term,             if(batch.batch_ordering_id > 1, null, coalesce(event_params.term,     url_params.utm_term))))     as term,
+      lower(coalesce(collected_traffic_source.manual_content,          if(batch.batch_ordering_id > 1, null, coalesce(event_params.content,  url_params.utm_content))))  as content,
+      lower(coalesce(collected_traffic_source.manual_source_platform,  if(batch.batch_ordering_id > 1, null, url_params.utm_source_platform)))                            as source_platform,
+      lower(coalesce(collected_traffic_source.manual_creative_format,  if(batch.batch_ordering_id > 1, null, url_params.utm_creative_format)))                            as creative_format,
+      lower(coalesce(collected_traffic_source.manual_marketing_tactic, if(batch.batch_ordering_id > 1, null, url_params.utm_marketing_tactic)))                           as marketing_tactic
+    ) as fixed_traffic_source,
+
+    -- Click ids: los que GA4 también recoge se toman primero de collected_traffic_source / event_params
+    struct(
+      ${P.CLICK_IDS.map((k) => P.CLICK_IDS_COLLECTED.includes(k)
+        ? `coalesce(collected_traffic_source.${k}, event_params.${k}, click_ids.${k}) as ${k}`
+        : `click_ids.${k} as ${k}`).join(",\n      ")}
+    ) as click_ids
+  from enriched
+),
+
+-- =====================================================================
+-- 6. Ajustes del origen: click ids sin UTM (google / bing cpc), referrers
+--    de apps Android y referrers normales (medio referral)
+-- =====================================================================
+fixed as (
+  select
+    * except (fixed_traffic_source),
+    struct(
+      fixed_traffic_source.campaign_id,
+
+      -- CAMPAIGN
+      case
+        when coalesce(fixed_traffic_source.campaign, '') in ('(organic)', '(referral)', '')
+          then case
+            when click_ids.gclid   is not null then '(not set)'
+            when click_ids.dclid   is not null then '(not set)'
+            when click_ids.srsltid is not null then 'Shopping Free Listings'
+            when click_ids.gbraid  is not null then '(not set)'
+            when click_ids.wbraid  is not null then '(not set)'
+            when click_ids.msclkid is not null then '(not set)'
+            else fixed_traffic_source.campaign
+          end
+        else fixed_traffic_source.campaign
+      end as campaign,
+
+      -- SOURCE
+      case
+        when fixed_traffic_source.source is null and event_params.page_referrer like '%android-app://com.google%' then 'google'
+        when fixed_traffic_source.source is null and event_params.page_referrer like '%android-app%'              then net.host(event_params.page_referrer)
+        when fixed_traffic_source.source is null and event_params.ignore_referrer != 'true' and event_params.page_referrer is not null
+             then net.host(event_params.page_referrer)
+        when ((fixed_traffic_source.source is not null and coalesce(fixed_traffic_source.campaign, '') in ('(organic)', '(referral)', ''))
+              or (fixed_traffic_source.source is null and fixed_traffic_source.campaign is null))
+          then case
+            when click_ids.gclid   is not null then 'google'
+            when click_ids.dclid   is not null then 'google'
+            when click_ids.srsltid is not null then 'google'
+            when click_ids.gbraid  is not null then 'google'
+            when click_ids.wbraid  is not null then 'google'
+            when click_ids.msclkid is not null then 'bing'
+            else fixed_traffic_source.source
+          end
+        else fixed_traffic_source.source
+      end as source,
+
+      -- MEDIUM
+      case
+        when ((fixed_traffic_source.medium is not null and coalesce(fixed_traffic_source.campaign, '') in ('(organic)', '(referral)', ''))
+              or (fixed_traffic_source.medium is null and fixed_traffic_source.campaign is null))
+          then case
+            when click_ids.gclid   is not null then 'cpc'
+            when click_ids.dclid   is not null then 'cpc'
+            when click_ids.srsltid is not null then 'organic'
+            when click_ids.gbraid  is not null then 'cpc'
+            when click_ids.wbraid  is not null then 'cpc'
+            when click_ids.msclkid is not null then 'cpc'
+            else fixed_traffic_source.medium
+          end
+        when fixed_traffic_source.medium is null and event_params.page_referrer like '%android-app://com.google%' then 'organic'
+        when fixed_traffic_source.medium is null and regexp_contains(event_params.page_referrer, r'^android-app://.*(pinterest|facebook|instagram|reddit|tiktok|linkedin|snapchat|messenger|twitter)') then 'social'
+        when fixed_traffic_source.medium is null and event_params.page_referrer like '%android-app%' then 'android-app'
+        when fixed_traffic_source.medium is null and event_params.ignore_referrer != 'true' and event_params.page_referrer is not null then 'referral'
+        else fixed_traffic_source.medium
+      end as medium,
+
+      fixed_traffic_source.term,
+      fixed_traffic_source.content,
+      fixed_traffic_source.source_platform,
+      fixed_traffic_source.creative_format,
+      fixed_traffic_source.marketing_tactic
+    ) as fixed_traffic_source
+  from traffic
+),
+
+-- =====================================================================
+-- 7. Metadatos: session_id, página, Measurement Protocol, tiene origen
+-- =====================================================================
+meta as (
+  select
+    *,
+    -- Heurística para hits de Measurement Protocol
+    (device.language is null and device.operating_system is null and device.category = 'desktop') as is_measurement_protocol_hit,
+
+    -- ID de sesión (NULL si falta ga_session_id). Incluye propiedad y stream.
+    farm_fingerprint(property_id || stream_id || user_pseudo_id || event_params.ga_session_id) as session_id,
+
+    -- Página: path sin query ni fragmento (RFC 3986, apéndice B)
+    struct(
+      lower(net.host(event_params.page_location)) as hostname,
+      event_params.page_location as location,
+      regexp_extract(event_params.page_location, r'^(?:(?:[^:\/?#]+):)?(?:\/\/(?:[^\/?#]*))?([^?#]*)(?:\?(?:[^#]*))?(?:#(?:.*))?') as path,
+      event_params.page_referrer as referrer,
+      event_params.page_title as title
+    ) as page,
+
+    -- El evento trae algún origen atribuible
+    case
+      when (fixed_traffic_source.source != 'direct' and fixed_traffic_source.medium != 'none') then true
+      when coalesce(fixed_traffic_source.source, fixed_traffic_source.medium) is not null then true
+      else false
+    end as has_source
+  from fixed
+),
+
+-- =====================================================================
+-- 8. Deduplicación por event_id. Si un evento está en la tabla diaria y
+--    en la intradía se queda la diaria (trae más campos).
+-- =====================================================================
+deduped as (
+  select
+    * replace (
+      (select as struct event_params.* except (${P.EVENT_PARAMS_PROJECTED.join(", ")})) as event_params
+    )
+  from meta
+  qualify row_number() over (
+    partition by event_id
+    order by if(starts_with(table_suffix, 'intraday_'), 1, 0), table_suffix
+  ) = 1
+)
+
+-- =====================================================================
+-- 9. Salida: numeración de hits y páginas dentro de la sesión
+-- =====================================================================
+select
+  current_timestamp() as loading_date,
+  deduped.*,
+  struct(
+    -- Orden de hits; desempate por posición en el lote para un orden fijo
+    if(user_pseudo_id is not null and event_params.ga_session_id is not null,
+      row_number() over (
+        partition by session_id
+        order by time.event_timestamp, batch.batch_ordering_id, batch.batch_event_index, event_id
+      ),
+      null
+    ) as hit_number,
+    -- Orden de páginas (cuando existe batch_page_id)
+    if(user_pseudo_id is not null and event_params.ga_session_id is not null and batch.batch_page_id is not null,
+      dense_rank() over (partition by session_id order by batch.batch_page_id),
+      null
+    ) as page_number
+  ) as session_info
+from deduped
+where ${h.dateFilter("event_date", incremental())}

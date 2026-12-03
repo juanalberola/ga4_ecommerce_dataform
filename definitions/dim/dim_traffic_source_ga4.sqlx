@@ -1,0 +1,75 @@
+config {
+  type: "table",
+  name: config.tables.dimTrafficSourceGa4,
+  schema: config.schemas.dimTrafficSourceGa4,
+  tags: config.tags.concat(["ga4_dim"]),
+  description: "Origen de tráfico de la sesión según GA4 (session_traffic_source_last_click), tal cual lo envía GA4: origen, campaña y grupos de canal de GA4 y campaña / grupo de anuncios de Google Ads. Clave: ga4_channel_key (incluye property_id). Columnas session_*_ga4.",
+  bigquery: {
+    clusterBy: ["property_id", "session_default_channel_group_ga4"]
+  }
+}
+
+js {
+  const h = helpers;
+  const ts = "session_traffic_source_last_click";
+  // [columna de salida (sin prefijo/sufijo), expresión]
+  const fields = [
+    ["source", `${ts}.cross_channel_campaign.source`],
+    ["medium", `${ts}.cross_channel_campaign.medium`],
+    ["campaign", `${ts}.cross_channel_campaign.campaign_name`],
+    ["campaign_id", `${ts}.cross_channel_campaign.campaign_id`],
+    ["source_platform", `${ts}.cross_channel_campaign.source_platform`],
+    ["default_channel_group", `${ts}.cross_channel_campaign.default_channel_group`],
+    ["primary_channel_group", `${ts}.cross_channel_campaign.primary_channel_group`],
+    ["ads_campaign_id", `${ts}.google_ads_campaign.campaign_id`],
+    ["ads_campaign_name", `${ts}.google_ads_campaign.campaign_name`],
+    ["ads_ad_group_id", `${ts}.google_ads_campaign.ad_group_id`],
+    ["ads_ad_group_name", `${ts}.google_ads_campaign.ad_group_name`],
+  ];
+}
+
+with sessions as (
+  select
+    ${h.ga4ChannelKey(ts + ".")} as ga4_channel_key,
+    property_id,
+    shop_name,
+    session_date,
+    ${fields.map(([n, e]) => `${e} as ${n}`).join(",\n    ")}
+  from ${ref(config.tables.sessions)}
+  where ${h.dateFilter("session_date", false)}
+),
+
+combinations as (
+  select
+    ga4_channel_key,
+    property_id,
+    shop_name,
+    ${fields.map(([n]) => n).join(",\n    ")},
+    min(session_date) as first_seen_date,
+    max(session_date) as last_seen_date
+  from sessions
+  group by
+    ga4_channel_key,
+    property_id,
+    shop_name,
+    ${fields.map(([n]) => n).join(",\n    ")}
+)
+
+select
+  c.ga4_channel_key,
+  c.property_id,
+  c.shop_name,
+  ${fields.slice(0, 7).map(([n]) => `c.${n} as session_${n}_ga4`).join(",\n  ")},
+  -- Agrupación propia aplicada a la atribución de GA4
+  ${custom_channel_group.customChannelGroupSql({
+    source: "c.source",
+    medium: "c.medium",
+    campaign: "c.campaign",
+    defaultChannel: "c.default_channel_group",
+    shopName: "c.shop_name",
+    propertyId: "c.property_id",
+  })} as session_custom_channel_group_ga4,
+  ${fields.slice(7).map(([n]) => `c.${n} as session_${n}_ga4`).join(",\n  ")},
+  c.first_seen_date,
+  c.last_seen_date
+from combinations c

@@ -1,0 +1,57 @@
+config {
+  type: "incremental",
+  name: config.tables.aggTransactionsHourly,
+  schema: config.schemas.aggTransactionsHourly,
+  tags: config.tags.concat(["ga4_agg"]),
+  description: "Pedidos e ingresos por hora local, tienda, canal (tres papeles), dispositivo, país, primera compra y consentimiento. Incluye las compras sin consentimiento (canal NULL, has_consent = false). Clientes distintos con sketch HLL. Partición transaction_date.",
+  bigquery: {
+    partitionBy: "transaction_date",
+    clusterBy: ["property_id", "lnd_default_channel_grouping", "country", "has_consent"],
+    requirePartitionFilter: true
+  }
+}
+
+js {
+  const h = helpers;
+  const a = agg_helpers;
+}
+
+pre_operations {
+  ${when(incremental(), h.deleteWindow(self(), "transaction_date"))}
+}
+
+with transactions as (
+  select *
+  from ${ref(config.tables.fctTransactions)}
+  where ${h.dateFilter("transaction_date", incremental())}
+),
+
+${a.trafficCtes(ref, true)}
+
+select
+  t.transaction_date,                                              -- DIM_GA4_DATE
+  t.transaction_hour,
+  t.property_id,
+  t.stream_id,                                                     -- DIM_GA4_SHOP
+  ${a.channelColumns(true)},
+  t.is_first_purchase,                                             -- NULL si el pedido no tiene user_id
+  t.has_consent,
+  sum(t.transactions)                                              as transactions,
+  sum(t.purchase_revenue)                                          as purchase_revenue,
+  sum(t.tax_value)                                                 as tax_value,
+  sum(t.shipping_value)                                            as shipping_value,
+  sum(t.refund_value)                                              as refund_value,
+  sum(t.total_item_quantity)                                       as total_item_quantity,
+  sum(t.unique_items)                                              as unique_items,
+  sum(t.item_revenue)                                              as item_revenue,
+  sum(t.net_item_revenue)                                          as net_item_revenue,
+  sum(t.net_quantity)                                              as net_quantity,
+  count(distinct t.user_id)                                        as customers,
+  hll_count.init(t.user_id)                                        as customers_hll,
+  current_timestamp()                                              as loading_date
+from transactions t
+${a.channelJoins(ref, "t")}
+group by
+  transaction_date, transaction_hour, property_id, stream_id,
+  ${a.channelColumnNames(true).join(", ")},
+  is_first_purchase, has_consent

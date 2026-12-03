@@ -1,0 +1,11 @@
+config {
+  type: "table",
+  name: config.tables.sourceCategories,
+  schema: config.schemas.sourceCategories,
+  tags: config.tags.concat(["ga4_source"]),
+  description: "Lista oficial de Google de categorías de fuente (SEARCH / SOCIAL / SHOPPING / VIDEO) para el grupo de canales predeterminado. Generada desde includes/source_categories.js."
+}
+
+-- Una fila por fuente. Se cruza en minúsculas con el origen de tráfico
+-- (que ya está en minúsculas) en INT_GA4_SESSIONS.
+${source_categories.sourceCategoriesSql()}

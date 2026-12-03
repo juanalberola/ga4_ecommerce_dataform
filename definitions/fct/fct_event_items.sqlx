@@ -1,0 +1,99 @@
+config {
+  type: "incremental",
+  name: config.tables.fctEventItems,
+  schema: config.schemas.fctEventItems,
+  tags: config.tags.concat(["ga4_fct"]),
+  description: "Hecho de items de eventos de ecommerce: una fila por item de cada evento (vista de producto, listas, carrito, checkout…), con las claves del evento y la del producto. Partición event_date.",
+  bigquery: {
+    partitionBy: "event_date",
+    clusterBy: ["property_id", "event_name", "item_id"],
+    requirePartitionFilter: true
+  }
+}
+
+js {
+  const h = helpers;
+  const fixedColumns = [
+    "event_item_key", "event_id", "item_index", "event_name", "property_id", "loading_date",
+    "is_final", "event_date", "stream_id", "session_id", "transaction_id", "item_id",
+    "product_key", "page_key", "pseudo_user_key", "geo_key", "device_key", "session_channel_key",
+    "lnd_channel_key", "ga4_channel_key", "event_hour", "has_consent", "item_variant",
+    "item_list_id", "item_list_name", "list_position", "promotion_id", "promotion_name",
+    "creative_name", "creative_slot", "affiliation", "coupon", "location_id", "quantity",
+    "price", "item_revenue", "item_refund",
+  ];
+  const itemParamColumns = config.itemParams.map((p) => p.name);
+  h.assertNoCollision(config.tables.fctEventItems, fixedColumns, itemParamColumns);
+}
+
+pre_operations {
+  ${when(incremental(), h.deleteWindow(self(), "event_date"))}
+}
+
+with items as (
+  select *
+  from ${ref(config.tables.eventItems)}
+  where ${h.dateFilter("event_date", incremental())}
+),
+
+-- Claves del evento (misma ventana)
+events as (
+  select
+    event_id,
+    page_key,
+    pseudo_user_key,
+    geo_key,
+    device_key,
+    session_channel_key,
+    lnd_channel_key,
+    ga4_channel_key,
+    event_hour,
+    has_consent
+  from ${ref(config.tables.fctEvents)}
+  where ${h.dateFilter("event_date", incremental())}
+)
+
+select
+  i.event_item_key,
+  i.event_id,                                                      -- FCT_GA4_EVENTS
+  i.item_index,
+  i.event_name,
+  i.property_id,
+  current_timestamp()                                              as loading_date,
+  i.is_final,
+  i.event_date,                                                    -- DIM_GA4_DATE
+  i.stream_id,                                                     -- DIM_GA4_SHOP
+  i.session_id,                                                    -- FCT_GA4_SESSIONS
+  i.transaction_id,
+  i.item_id,
+  ${h.productKey("i.item_id", "i.property_id")}                    as product_key,         -- DIM_GA4_PRODUCT
+  e.page_key,                                                      -- DIM_GA4_PAGE
+  e.pseudo_user_key,                                               -- DIM_GA4_USER
+  e.geo_key,                                                       -- DIM_GA4_GEO
+  e.device_key,                                                    -- DIM_GA4_DEVICE
+  e.session_channel_key,                                           -- DIM_GA4_TRAFFIC_SOURCE (origen de sesión)
+  e.lnd_channel_key,                                               -- DIM_GA4_TRAFFIC_SOURCE (last non-direct)
+  e.ga4_channel_key,                                               -- DIM_GA4_TRAFFIC_SOURCE_GA4
+  e.event_hour,
+  e.has_consent,
+  i.item_variant,
+  i.item_list_id,
+  i.item_list_name,
+  safe_cast(i.item_list_index as int64)                            as list_position,
+  i.promotion_id,
+  i.promotion_name,
+  i.creative_name,
+  i.creative_slot,
+  i.affiliation,
+  i.coupon,
+  i.location_id,
+  -- Métricas
+  i.quantity,
+  i.price,
+  i.item_revenue,
+  i.item_refund
+  -- Parámetros de item (config.itemParams)
+  ${h.flattenColumns("i.item_params", itemParamColumns)}
+from items i
+left join events e
+  on e.event_id = i.event_id

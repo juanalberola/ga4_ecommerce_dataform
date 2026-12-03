@@ -1,0 +1,39 @@
+config {
+  type: "table",
+  name: config.tables.dimDate,
+  schema: config.schemas.dimDate,
+  tags: config.tags.concat(["ga4_dim"]),
+  description: "Calendario: una fila por día desde start_date hasta el 31-dic del año siguiente. Clave: date.",
+  bigquery: {
+    clusterBy: ["date"]
+  }
+}
+
+with dates as (
+  select date
+  from unnest(generate_date_array(
+    ${helpers.startDateSql()},
+    date(extract(year from current_date()) + 1, 12, 31)
+  )) as date
+)
+
+select
+  date,
+  extract(year from date)                                as year,
+  extract(quarter from date)                             as quarter,
+  extract(month from date)                               as month,
+  format_date('%Y-%m', date)                             as year_month,
+  ['enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio', 'julio',
+   'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre'
+  ][offset(extract(month from date) - 1)]                as month_name,
+  date_trunc(date, month)                                as month_start_date,
+  extract(isoyear from date)                             as iso_year,
+  extract(isoweek from date)                             as iso_week,
+  date_trunc(date, isoweek)                              as week_start_date,
+  extract(day from date)                                 as day_of_month,
+  extract(dayofyear from date)                           as day_of_year,
+  mod(extract(dayofweek from date) + 5, 7) + 1           as day_of_week,   -- 1 = lunes … 7 = domingo
+  ['lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado', 'domingo'
+  ][offset(mod(extract(dayofweek from date) + 5, 7))]    as day_name,
+  extract(dayofweek from date) in (1, 7)                 as is_weekend     -- domingo = 1, sábado = 7
+from dates

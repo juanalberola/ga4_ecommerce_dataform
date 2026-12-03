@@ -1,0 +1,66 @@
+config {
+  type: "incremental",
+  name: config.tables.usersCore,
+  schema: config.schemas.usersCore,
+  tags: config.tags.concat(["ga4_intermediate"]),
+  description: "Relación navegador (user_pseudo_id) ↔ persona (user_id) por tienda, con primera/última asociación y origen del primer contacto. Una fila por (property_id, user_pseudo_id, user_id), user_id puede ser NULL.",
+  uniqueKey: ["core_key"],
+  bigquery: {
+    clusterBy: ["property_id", "user_pseudo_id"]
+  }
+}
+
+js {
+  const h = helpers;
+}
+
+-- Incremental con MERGE por core_key: la ventana se agrega y se fusiona
+-- con lo ya guardado (fechas mínimas / máximas, primer origen).
+with window_agg as (
+  select
+    property_id,
+    user_pseudo_id,
+    user_id,   -- ya limpio en la tabla maestra
+    ${h.lastValueBy("stream_id", "time.event_timestamp_utc", false)} as stream_id,
+    min(time.event_timestamp_utc) as first_associated_at,
+    max(time.event_timestamp_utc) as last_associated_at,
+    min(time.user_first_touch_timestamp_utc) as first_touch_at,
+    ${h.firstValueBy(`if(coalesce(first_user_traffic_source.source, first_user_traffic_source.medium, first_user_traffic_source.campaign_name) is null, null, first_user_traffic_source)`)} as first_user_traffic_source
+  from ${ref(config.tables.events)}
+  where user_pseudo_id is not null
+    and ${h.dateFilter("event_date", incremental())}
+  group by property_id, user_pseudo_id, user_id
+),
+
+src as (
+  select
+    ${h.hashKey(["property_id", "user_pseudo_id", "user_id"])} as core_key,
+    *
+  from window_agg
+)
+
+${incremental() ? `
+select
+  n.core_key,
+  n.property_id,
+  n.user_pseudo_id,
+  n.user_id,
+  -- Stream de la asociación más reciente
+  if(o.last_associated_at is null or n.last_associated_at >= o.last_associated_at, n.stream_id, o.stream_id) as stream_id,
+  least(n.first_associated_at, coalesce(o.first_associated_at, n.first_associated_at)) as first_associated_at,
+  greatest(n.last_associated_at, coalesce(o.last_associated_at, n.last_associated_at)) as last_associated_at,
+  case
+    when o.first_touch_at is null then n.first_touch_at
+    when n.first_touch_at is null then o.first_touch_at
+    else least(n.first_touch_at, o.first_touch_at)
+  end as first_touch_at,
+  -- Se conserva el primer origen ya guardado si es anterior
+  if(o.first_user_traffic_source is not null
+       and (n.first_user_traffic_source is null or o.first_associated_at < n.first_associated_at),
+     o.first_user_traffic_source, n.first_user_traffic_source) as first_user_traffic_source
+from src n
+left join ${self()} o
+  on o.core_key = n.core_key
+` : `
+select * from src
+`}

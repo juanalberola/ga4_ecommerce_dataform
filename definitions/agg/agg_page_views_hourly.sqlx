@@ -1,0 +1,51 @@
+config {
+  type: "incremental",
+  name: config.tables.aggPageViewsHourly,
+  schema: config.schemas.aggPageViewsHourly,
+  tags: config.tags.concat(["ga4_agg"]),
+  description: "Páginas vistas, entradas, salidas, scrolls y tiempo de interacción por hora local, tienda, atributos de página (config.pageAttributes), canal, dispositivo, país y consentimiento. No va a nivel de URL para no multiplicar filas. Partición event_date.",
+  bigquery: {
+    partitionBy: "event_date",
+    clusterBy: ["property_id", "country", "lnd_default_channel_grouping"],
+    requirePartitionFilter: true
+  }
+}
+
+js {
+  const h = helpers;
+  const a = agg_helpers;
+  const pageAttrs = config.pageAttributes;
+}
+
+pre_operations {
+  ${when(incremental(), h.deleteWindow(self(), "event_date"))}
+}
+
+with events as (
+  select *
+  from ${ref(config.tables.fctEvents)}
+  where ${h.dateFilter("event_date", incremental())}
+    and (event_name in ('page_view', 'scroll') or engagement_time_msec > 0)
+),
+
+${a.trafficCtes(ref, false)}
+
+select
+  e.event_date,                                                    -- DIM_GA4_DATE
+  e.event_hour,
+  e.property_id,
+  e.stream_id,                                                     -- DIM_GA4_SHOP
+  ${pageAttrs.map((p) => `e.${p},\n  `).join("")}${a.channelColumns(false)},
+  e.has_consent,
+  countif(e.event_name = 'page_view')                              as page_views,
+  countif(e.event_name = 'page_view' and e.is_entrance)            as entrances,
+  countif(e.event_name = 'page_view' and e.is_exit)                as exits,
+  countif(e.event_name = 'scroll')                                 as scrolls,
+  sum(e.engagement_time_msec)                                      as engagement_time_msec,
+  current_timestamp()                                              as loading_date
+from events e
+${a.channelJoins(ref, "e")}
+group by
+  event_date, event_hour, property_id, stream_id,
+  ${pageAttrs.map((p) => `${p}, `).join("")}${a.channelColumnNames(false).join(", ")},
+  has_consent

@@ -1,0 +1,104 @@
+config {
+  type: "incremental",
+  name: config.tables.fctSessions,
+  schema: config.schemas.fctSessions,
+  tags: config.tags.concat(["ga4_fct"]),
+  description: "Hecho de sesiones: una fila por sesión, con claves hash a las dimensiones (calculadas sin joins) y métricas de embudo. Partición session_date.",
+  bigquery: {
+    partitionBy: "session_date",
+    clusterBy: ["property_id", "session_id"],
+    requirePartitionFilter: true
+  }
+}
+
+js {
+  const h = helpers;
+}
+
+pre_operations {
+  ${when(incremental(), h.deleteWindow(self(), "session_date"))}
+}
+
+with sessions as (
+  select *
+  from ${ref(config.tables.sessions)}
+  where ${h.dateFilter("session_date", incremental())}
+),
+
+-- Recuentos de eventos por sesión
+event_counts as (
+  select
+    session_id,
+    count(*)                                  as events,
+    countif(event_name = 'page_view')         as page_views,
+    countif(event_name = 'view_item_list')    as list_views,
+    countif(event_name = 'view_item')         as product_views,
+    countif(event_name = 'add_to_cart')       as add_to_carts,
+    countif(event_name = 'begin_checkout')    as begin_checkouts,
+    countif(event_name = 'add_shipping_info') as shipping_infos,
+    countif(event_name = 'add_payment_info')  as payment_infos
+  from ${ref(config.tables.events)}
+  where ${h.dateFilter("event_date", incremental())}
+    and session_id is not null
+  group by session_id
+),
+
+-- Compras por sesión (pedidos deduplicados)
+purchase_counts as (
+  select
+    session_id,
+    count(*)                        as purchases,
+    sum(ecommerce.purchase_revenue) as purchase_revenue
+  from ${ref(config.tables.transactions)}
+  where ${h.dateFilter("transaction_date", incremental())}
+    and session_id is not null
+  group by session_id
+)
+
+select
+  s.session_id,
+  s.property_id,
+  current_timestamp()                                              as loading_date,
+  s.is_final,
+  s.session_date,                                                  -- DIM_GA4_DATE
+  s.stream_id,                                                     -- DIM_GA4_SHOP
+  ${h.pseudoUserKey("s.")}                                         as pseudo_user_key,     -- DIM_GA4_USER
+  ${h.geoKey("s.geo.")}                                            as geo_key,             -- DIM_GA4_GEO
+  ${h.deviceKey("s.device.")}                                      as device_key,          -- DIM_GA4_DEVICE
+  ${h.pageKeyOrNull("s.landing_page.landing_page_hostname", "s.landing_page.landing_page_path")} as landing_page_key,  -- DIM_GA4_PAGE (aterrizaje)
+  ${h.pageKeyOrNull("s.exit_page.exit_page_hostname", "s.exit_page.exit_page_path")}             as exit_page_key,     -- DIM_GA4_PAGE (salida)
+  ${h.channelKey("s.session_source.", "s.property_id")}                     as session_channel_key,  -- DIM_GA4_TRAFFIC_SOURCE (origen de sesión)
+  ${h.channelKey("s.last_non_direct_traffic_source.", "s.property_id")}     as lnd_channel_key,      -- DIM_GA4_TRAFFIC_SOURCE (last non-direct)
+  ${h.ga4ChannelKey("s.session_traffic_source_last_click.", "s.property_id")} as ga4_channel_key,    -- DIM_GA4_TRAFFIC_SOURCE_GA4
+  ${h.localHour("s.time.session_start_timestamp_utc", "s.property_id")}    as session_start_hour,   -- hora local de la tienda
+  s.time.session_start_timestamp_utc,
+  s.time.session_end_timestamp_utc,
+  s.ga_session_number,
+  s.ga_session_number = 1                                          as is_new_user,
+  s.session_info.is_engaged_session,
+  s.session_info.is_direct_session,
+  s.is_multiday_session,
+  s.session_info.is_debug_session,
+  s.session_info.is_cross_domain,
+  s.custom_channel_group,
+  s.lnd_custom_channel_group,
+  -- Métricas
+  1                                                                as sessions,
+  if(s.session_info.is_engaged_session, 1, 0)                      as engaged_sessions,
+  s.time.session_duration_s,
+  s.time.engagement_time_msec,
+  coalesce(e.events, 0)                                            as events,
+  coalesce(e.page_views, 0)                                        as page_views,
+  coalesce(e.list_views, 0)                                        as list_views,
+  coalesce(e.product_views, 0)                                     as product_views,
+  coalesce(e.add_to_carts, 0)                                      as add_to_carts,
+  coalesce(e.begin_checkouts, 0)                                   as begin_checkouts,
+  coalesce(e.shipping_infos, 0)                                    as shipping_infos,
+  coalesce(e.payment_infos, 0)                                     as payment_infos,
+  coalesce(p.purchases, 0)                                         as purchases,
+  coalesce(p.purchase_revenue, 0)                                  as purchase_revenue
+from sessions s
+left join event_counts e
+  on e.session_id = s.session_id
+left join purchase_counts p
+  on p.session_id = s.session_id

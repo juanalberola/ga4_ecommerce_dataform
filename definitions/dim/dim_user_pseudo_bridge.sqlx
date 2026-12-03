@@ -1,0 +1,21 @@
+config {
+  type: "table",
+  name: config.tables.userBridge,
+  schema: config.schemas.userBridge,
+  tags: config.tags.concat(["ga4_dim"]),
+  description: "Puente navegador (user_pseudo_id) ↔ persona (user_id), muchos a muchos, por tienda. Solo asociaciones con user_id.",
+  bigquery: {
+    clusterBy: ["property_id", "user_id"]
+  }
+}
+
+select
+  ${helpers.pseudoUserKey()} as pseudo_user_key,   -- FK a la dimensión de usuario
+  property_id,
+  user_pseudo_id,
+  user_id,
+  stream_id,
+  first_associated_at,
+  last_associated_at
+from ${ref(config.tables.usersCore)}
+where user_id is not null

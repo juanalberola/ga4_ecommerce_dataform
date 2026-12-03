@@ -1,0 +1,37 @@
+config {
+  type: "view",
+  name: config.tables.aggFunnelHourly,
+  schema: config.schemas.aggFunnelHourly,
+  tags: config.tags.concat(["ga4_agg"]),
+  description: "Embudo de compra en formato largo sobre el agregado de sesiones por hora: una fila por paso (list_view → purchase) con sesiones que llegan al paso y eventos. Hay que filtrar por session_date (la tabla de origen exige filtro de partición)."
+}
+
+js {
+  // Métricas del agregado de sesiones que se pasan a formato largo
+  const metricColumns = [
+    "sessions", "engaged_sessions", "session_duration_s", "engagement_time_msec",
+    "events", "page_views", "list_views", "product_views", "add_to_carts", "begin_checkouts",
+    "shipping_infos", "payment_infos",
+    "sessions_with_list_view", "sessions_with_product_view", "sessions_with_add_to_cart",
+    "sessions_with_begin_checkout", "sessions_with_shipping_info", "sessions_with_payment_info",
+    "sessions_with_purchase", "purchases", "purchase_revenue", "loading_date",
+  ];
+}
+
+select
+  a.* except (${metricColumns.join(", ")}),
+  step.step_order,
+  step.step_name,
+  step.sessions,   -- sesiones que llegan al paso
+  step.events      -- eventos del paso
+from ${ref(config.tables.aggSessionsHourly)} a,
+unnest([
+  struct(1 as step_order, 'list_view' as step_name, a.sessions_with_list_view as sessions, a.list_views as events),
+  struct(2, 'product_view',   a.sessions_with_product_view,   a.product_views),
+  struct(3, 'add_to_cart',    a.sessions_with_add_to_cart,    a.add_to_carts),
+  struct(4, 'begin_checkout', a.sessions_with_begin_checkout, a.begin_checkouts),
+  struct(5, 'shipping_info',  a.sessions_with_shipping_info,  a.shipping_infos),
+  struct(6, 'payment_info',   a.sessions_with_payment_info,   a.payment_infos),
+  struct(7, 'purchase',       a.sessions_with_purchase,       a.purchases)
+]) as step
+where step.sessions > 0 or step.events > 0

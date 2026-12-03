@@ -1,0 +1,288 @@
+config {
+  type: "incremental",
+  name: config.tables.sessions,
+  schema: config.schemas.sessions,
+  tags: config.tags.concat(["ga4_intermediate"]),
+  description: "Sesiones GA4 (una fila por session_id) con los tres papeles de atribución: origen de la sesión (primer origen no vacío), last non-direct con lookback y atribución de GA4 tal cual (session_traffic_source_last_click).",
+  bigquery: {
+    partitionBy: "session_date",
+    clusterBy: ["property_id", "session_id"],
+    requirePartitionFilter: true
+  }
+}
+
+js {
+  const h = helpers;
+  const dcg = channel_grouping.defaultChannelGrouping;
+  const ccg = custom_channel_group.customChannelGroupSql;
+  // Ventana del last non-direct en milisegundos (RANGE sobre unix_millis)
+  const lookbackMs = config.lookbackDays * 86400000;
+}
+
+pre_operations {
+  ${when(incremental(), h.deleteWindow(self(), "session_date"))}
+}
+
+-- =====================================================================
+-- 1. Eventos de entrada
+--    Incremental: la ventana + 1 día (completa las sesiones que empezaron
+--    antes de medianoche del primer día; se descartan al final porque su
+--    partición no se reescribe). La historia del last non-direct no se lee
+--    de eventos sino de esta misma tabla (paso 5).
+--    Completa: desde start_date.
+-- =====================================================================
+with events as (
+  select *
+  from ${ref(config.tables.events)}
+  where ${incremental()
+    ? `event_date >= ${h.windowStart(1)}`
+    : `event_date >= ${h.startDateSql()}`}
+),
+
+-- =====================================================================
+-- 2. Agregación por sesión: primer/último valor de cada atributo
+-- =====================================================================
+aggregates as (
+  select
+    session_id,
+    stream_id,
+    user_pseudo_id,
+    property_id,
+    shop_name,
+    min(table_suffix) as table_suffix,
+    count(distinct table_suffix) > 1 as is_multiday_session,
+    max(is_final) as is_final,
+
+    -- Contexto del primer evento
+    ${h.firstValueBy("device")} as device,
+    ${h.firstValueBy("geo")} as geo,
+    ${h.firstValueBy("app_info")} as app_info,
+    ${h.firstValueBy("platform")} as platform,
+
+    -- Página de aterrizaje
+    struct(
+      ${h.firstValueBy("page.location")} as landing_page_location,
+      ${h.firstValueBy("page.path")} as landing_page_path,
+      ${h.firstValueBy("page.hostname")} as landing_page_hostname,
+      ${h.firstValueBy("page.referrer")} as landing_page_referrer,
+      ${h.firstValueBy("event_params.content_group")} as landing_content_group
+    ) as landing_page,
+
+    -- Atribución de GA4: la misma en todos los eventos de la sesión
+    ${h.firstValueBy("session_traffic_source_last_click")} as session_traffic_source_last_click,
+
+    -- Primer y último origen no vacío de la sesión (nuestra atribución)
+    ${h.firstValueBy(h.trafficSourceOrNull("fixed_traffic_source"))} as first_traffic_source,
+    ${h.lastValueBy(h.trafficSourceOrNull("fixed_traffic_source"))} as last_traffic_source,
+    ${h.firstValueBy(h.clickIdsOrNull("click_ids"))} as first_click_ids,
+    ${h.lastValueBy(h.clickIdsOrNull("click_ids"))} as last_click_ids,
+
+    -- Página de salida
+    struct(
+      ${h.lastValueBy("page.location")} as exit_page_location,
+      ${h.lastValueBy("page.path")} as exit_page_path,
+      ${h.lastValueBy("page.hostname")} as exit_page_hostname,
+      ${h.lastValueBy("event_params.content_group")} as exit_content_group
+    ) as exit_page,
+
+    min(event_params.ga_session_number) as ga_session_number,
+    min(event_date) as session_date,
+    min(time.event_timestamp_utc) as session_start_timestamp_utc,
+    max(time.event_timestamp_utc) as session_end_timestamp_utc,
+    sum(event_params.engagement_time_msec) as engagement_time_msec,
+
+    struct(
+      logical_or(event_params.session_engaged = '1') as is_engaged_session,
+      logical_or(has_source) as is_with_source,
+      not logical_or(has_source) as is_direct_session,
+      logical_or(url_params.gtm_debug is not null) as is_debug_session,   -- modo depuración de GTM
+      logical_or(url_params._gl is not null) as is_cross_domain           -- llega con _gl (cross-domain)
+    ) as session_info
+  from events
+  where
+    user_pseudo_id is not null
+    and session_id is not null   -- sin ga_session_id no hay sesión
+  group by
+    session_id,
+    stream_id,
+    user_pseudo_id,
+    property_id,
+    shop_name
+),
+
+-- Lista oficial de categorías de fuente (en minúsculas, como el origen)
+source_categories as (
+  select lower(source) as source, source_category
+  from ${ref(config.tables.sourceCategories)}
+),
+
+-- =====================================================================
+-- 3. Tiempos de sesión y grupo de canales del primer y último origen
+-- =====================================================================
+enriched as (
+  select
+    a.* except (
+      session_start_timestamp_utc,
+      session_end_timestamp_utc,
+      engagement_time_msec,
+      first_traffic_source,
+      last_traffic_source,
+      first_click_ids,
+      last_click_ids
+    ),
+    struct(
+      a.session_start_timestamp_utc,
+      a.session_end_timestamp_utc,
+      a.engagement_time_msec,
+      timestamp_diff(a.session_end_timestamp_utc, a.session_start_timestamp_utc, second) as session_duration_s
+    ) as time,
+    struct(
+      (
+        select as struct
+          a.first_traffic_source.*,
+          a.first_click_ids.*,
+          ${dcg("a.first_traffic_source", "cf.source_category")} as default_channel_grouping
+      ) as first,
+      (
+        select as struct
+          a.last_traffic_source.*,
+          a.last_click_ids.*,
+          ${dcg("a.last_traffic_source", "cl.source_category")} as default_channel_grouping
+      ) as last
+    ) as session_source
+  from aggregates a
+  left join source_categories cf
+    on cf.source = a.first_traffic_source.source
+  left join source_categories cl
+    on cl.source = a.last_traffic_source.source
+),
+
+-- =====================================================================
+-- 4. Una fila por session_id: la que empieza antes y, a igual inicio,
+--    la que acaba más tarde
+-- =====================================================================
+dedup as (
+  select *
+  from enriched
+  qualify row_number() over (
+    partition by session_id
+    order by time.session_start_timestamp_utc asc, time.session_end_timestamp_utc desc
+  ) = 1
+),
+
+-- =====================================================================
+-- 5. Last non-direct: si la sesión trae origen, ese origen; si no, el
+--    último origen no vacío de las sesiones del mismo navegador y tienda
+--    en los ${config.lookbackDays} días anteriores.
+-- =====================================================================
+${incremental() ? `
+current_sessions as (
+  select *
+  from dedup
+  where session_date >= ${h.windowStart()}
+),
+
+-- Historia: sesiones ya guardadas fuera de la ventana (solo su último origen)
+history_sessions as (
+  select
+    property_id,
+    user_pseudo_id,
+    session_id,
+    time.session_start_timestamp_utc as session_start_timestamp_utc,
+    session_last_source as last_source,
+    false as is_current
+  from ${self()}
+  where session_date >= ${h.windowStart(config.lookbackDays + 2)}
+    and session_date <  ${h.windowStart()}
+),
+
+candidate_sessions as (
+  select
+    property_id,
+    user_pseudo_id,
+    session_id,
+    time.session_start_timestamp_utc as session_start_timestamp_utc,
+    session_source.last as last_source,
+    true as is_current
+  from current_sessions
+  union all
+  select * from history_sessions
+),
+
+lookback as (
+  select
+    session_id,
+    is_current,
+    last_value(${h.trafficSourceOrNull("last_source")} ignore nulls) over lookback_window as lookback_last_source
+  from candidate_sessions
+  window lookback_window as (
+    -- Por tienda: una sesión no hereda el canal de otra tienda
+    partition by property_id, user_pseudo_id
+    order by unix_millis(session_start_timestamp_utc)
+    range between ${lookbackMs} preceding and current row
+  )
+),
+
+lnd_sessions as (
+  select
+    c.*,
+    if(c.session_info.is_with_source, c.session_source.first, l.lookback_last_source) as last_non_direct_traffic_source
+  from current_sessions c
+  left join lookback l
+    on  l.session_id = c.session_id
+    and l.is_current
+)
+` : `
+lnd_sessions as (
+  select
+    *,
+    if(
+      session_info.is_with_source,
+      session_source.first,
+      last_value(${h.trafficSourceOrNull("session_source.last")} ignore nulls) over lookback_window
+    ) as last_non_direct_traffic_source
+  from dedup
+  window lookback_window as (
+    -- Por tienda: una sesión no hereda el canal de otra tienda
+    partition by property_id, user_pseudo_id
+    order by unix_millis(time.session_start_timestamp_utc)
+    range between ${lookbackMs} preceding and current row
+  )
+)
+`}
+
+-- =====================================================================
+-- 6. Salida: sin origen en el lookback → Direct; agrupación propia
+-- =====================================================================
+select
+  current_timestamp() as loading_date,
+  * except (session_source)
+    replace (
+      (
+        select as struct
+          last_non_direct_traffic_source.* except (default_channel_grouping),
+          coalesce(last_non_direct_traffic_source.default_channel_grouping, 'Direct') as default_channel_grouping
+      ) as last_non_direct_traffic_source
+    ),
+  -- Origen de la sesión (primer origen no vacío)
+  session_source.first as session_source,
+  -- Último origen de la sesión: historia para el last non-direct
+  session_source.last as session_last_source,
+  -- Agrupación propia (includes/custom_channel_group.js)
+  ${ccg({
+    source: "session_source.first.source",
+    medium: "session_source.first.medium",
+    campaign: "session_source.first.campaign",
+    defaultChannel: "session_source.first.default_channel_grouping",
+    shopName: "shop_name",
+    propertyId: "property_id",
+  })} as custom_channel_group,
+  ${ccg({
+    source: "last_non_direct_traffic_source.source",
+    medium: "last_non_direct_traffic_source.medium",
+    campaign: "last_non_direct_traffic_source.campaign",
+    defaultChannel: "coalesce(last_non_direct_traffic_source.default_channel_grouping, 'Direct')",
+    shopName: "shop_name",
+    propertyId: "property_id",
+  })} as lnd_custom_channel_group
+from lnd_sessions

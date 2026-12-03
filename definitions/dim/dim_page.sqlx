@@ -1,0 +1,51 @@
+config {
+  type: "incremental",
+  name: config.tables.dimPage,
+  schema: config.schemas.dimPage,
+  tags: config.tags.concat(["ga4_dim"]),
+  description: "Página = hostname + path (sin query string), con el último título y los atributos de página de config.pageAttributes. Clave: page_key.",
+  uniqueKey: ["page_key"],
+  bigquery: {
+    clusterBy: ["hostname"]
+  }
+}
+
+js {
+  const h = helpers;
+  // Atributos descriptivos: título + parámetros de página configurados
+  const attrs = [["title", "page.title"]].concat(
+    config.pageAttributes.map((a) => [a, `event_params_custom.${a}`])
+  );
+}
+
+-- Incremental con MERGE por page_key: atributos más recientes de la
+-- ventana (o los ya guardados si en la ventana no llegan) y fechas.
+with window_pages as (
+  select
+    ${h.pageKey("page.hostname", "page.path")} as page_key,
+    page.hostname,
+    page.path,
+    ${attrs.map(([name, expr]) => `${h.lastValueBy(expr)} as ${name}`).join(",\n    ")},
+    min(event_date) as first_seen_date,
+    max(event_date) as last_seen_date
+  from ${ref(config.tables.events)}
+  where ${h.dateFilter("event_date", incremental())}
+    and page.hostname is not null
+    and page.path is not null
+  group by page_key, hostname, path
+)
+
+${incremental() ? `
+select
+  n.page_key,
+  n.hostname,
+  n.path,
+  ${attrs.map(([name]) => `coalesce(n.${name}, o.${name}) as ${name}`).join(",\n  ")},
+  least(n.first_seen_date, coalesce(o.first_seen_date, n.first_seen_date)) as first_seen_date,
+  greatest(n.last_seen_date, coalesce(o.last_seen_date, n.last_seen_date)) as last_seen_date
+from window_pages n
+left join ${self()} o
+  on o.page_key = n.page_key
+` : `
+select * from window_pages
+`}

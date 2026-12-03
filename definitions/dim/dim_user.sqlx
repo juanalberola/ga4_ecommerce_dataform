@@ -1,0 +1,57 @@
+config {
+  type: "table",
+  name: config.tables.dimUser,
+  schema: config.schemas.dimUser,
+  tags: config.tags.concat(["ga4_dim"]),
+  description: "Navegador por tienda (property_id + user_pseudo_id) con su último user_id, nº de user_id distintos y si ha comprado. Clave: pseudo_user_key.",
+  bigquery: {
+    clusterBy: ["pseudo_user_key"]
+  }
+}
+
+js {
+  const h = helpers;
+}
+
+with per_pseudo as (
+  select
+    property_id,
+    user_pseudo_id,
+    ${h.lastValueBy("stream_id", "last_associated_at")} as stream_id,
+    ${h.lastValueBy("user_id", "last_associated_at")} as user_id,
+    count(distinct user_id) as n_user_ids,
+    min(first_associated_at) as first_seen_at,
+    max(last_associated_at) as last_seen_at,
+    min(first_touch_at) as first_touch_at,
+    ${h.firstValueBy("first_user_traffic_source", "first_associated_at")} as first_user_traffic_source
+  from ${ref(config.tables.usersCore)}
+  group by property_id, user_pseudo_id
+),
+
+-- Navegadores con alguna compra
+buyers as (
+  select distinct property_id, user_pseudo_id
+  from ${ref(config.tables.transactions)}
+  where user_pseudo_id is not null
+    and ${h.dateFilter("transaction_date", false)}
+)
+
+select
+  ${h.pseudoUserKey("p.")} as pseudo_user_key,
+  p.property_id,
+  p.user_pseudo_id,
+  p.stream_id,
+  p.user_id,
+  p.n_user_ids,
+  p.n_user_ids >= ${config.sharedDeviceThreshold} as is_shared_device,
+  b.user_pseudo_id is not null as has_purchased,
+  p.first_seen_at,
+  p.last_seen_at,
+  p.first_touch_at,
+  p.first_user_traffic_source.source        as first_user_source,
+  p.first_user_traffic_source.medium        as first_user_medium,
+  p.first_user_traffic_source.campaign_name as first_user_campaign
+from per_pseudo p
+left join buyers b
+  on  b.property_id = p.property_id
+  and b.user_pseudo_id = p.user_pseudo_id

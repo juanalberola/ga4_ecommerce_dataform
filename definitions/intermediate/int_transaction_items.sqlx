@@ -1,0 +1,66 @@
+config {
+  type: "incremental",
+  name: config.tables.transactionItems,
+  schema: config.schemas.transactionItems,
+  tags: config.tags.concat(["ga4_intermediate"]),
+  description: "Líneas de pedido GA4: una fila por item de cada pedido deduplicado.",
+  bigquery: {
+    partitionBy: "transaction_date",
+    clusterBy: ["property_id", "transaction_id"],
+    requirePartitionFilter: true
+  }
+}
+
+js {
+  const h = helpers;
+  const itemParams = h.paramsStruct("item.item_params", config.itemParams);
+}
+
+pre_operations {
+  ${when(incremental(), h.deleteWindow(self(), "transaction_date"))}
+}
+
+with transactions as (
+  select * except (duplicate_count)
+  from (
+    select
+      *,
+      -- Ya viene deduplicado; se repite por si la lógica de origen cambia
+      row_number() over (
+        partition by coalesce(transaction_id_pr_st, cast(event_id as string))
+        order by time.event_timestamp
+      ) as duplicate_count
+    from ${ref(config.tables.transactions)}
+    where ${h.dateFilter("transaction_date", incremental())}
+  )
+  where duplicate_count = 1
+)
+
+select
+  current_timestamp() as loading_date,
+  ${h.hashKey(["t.property_id", "coalesce(t.transaction_id, cast(t.event_id as string))", "line_number"])} as transaction_line_key,
+  t.* except (
+    loading_date,      -- se recalcula
+    item_totals,       -- cabecera
+    is_final,
+    time,
+    currency,
+    coupon,
+    ecommerce,
+    items,             -- se explota abajo
+    net_item_totals    -- es de cabecera: repetido en cada línea inflaba las sumas
+  ),
+  t.is_final,
+  t.time.event_timestamp_utc as transaction_timestamp_utc,
+  t.currency as transaction_currency,
+  -- Totales netos de la línea
+  struct(
+    item.quantity as quantity,
+    item.item_revenue_in_usd as item_revenue_in_usd,
+    item.item_revenue as item_revenue
+  ) as net_item_totals,
+  item.* except (item_params),
+  line_number
+  ${h.optionalColumn(itemParams, "item_params")}
+from transactions t,
+  unnest(t.items) as item with offset as line_number

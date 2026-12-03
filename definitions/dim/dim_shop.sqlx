@@ -1,0 +1,53 @@
+config {
+  type: "table",
+  name: config.tables.dimShop,
+  schema: config.schemas.dimShop,
+  tags: config.tags.concat(["ga4_dim"]),
+  description: "Tienda / stream de datos: una fila por stream_id, con los atributos de la propiedad de config.properties. Clave: stream_id."
+}
+
+js {
+  const h = helpers;
+}
+
+-- Propiedades configuradas (includes/config.js)
+with properties as (
+  select *
+  from unnest([
+    ${config.properties.map((p) => `struct(
+      '${p.propertyId}' as property_id,
+      '${p.shopName}' as shop_name,
+      '${p.brand}' as brand,
+      '${p.timezone}' as timezone
+    )`).join(",\n    ")}
+  ])
+),
+
+-- Streams vistos en las sesiones
+streams as (
+  select
+    stream_id,
+    property_id,
+    ${h.lastValueBy("platform", "session_date")} as platform,
+    approx_top_count(landing_page.landing_page_hostname, 1)[safe_offset(0)].value as main_hostname,
+    min(session_date) as first_seen_date,
+    max(session_date) as last_seen_date
+  from ${ref(config.tables.sessions)}
+  where ${h.dateFilter("session_date", false)}
+    and stream_id is not null
+  group by stream_id, property_id
+)
+
+select
+  s.stream_id,
+  s.property_id,
+  p.shop_name,
+  p.brand,
+  s.platform,
+  p.timezone,
+  s.main_hostname,
+  s.first_seen_date,
+  s.last_seen_date
+from streams s
+left join properties p
+  on p.property_id = s.property_id

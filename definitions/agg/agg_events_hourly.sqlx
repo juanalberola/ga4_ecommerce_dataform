@@ -1,0 +1,55 @@
+config {
+  type: "incremental",
+  name: config.tables.aggEventsHourly,
+  schema: config.schemas.aggEventsHourly,
+  tags: config.tags.concat(["ga4_agg"]),
+  description: "Eventos no ecommerce (sin los de config.aggEventsExcluded) por hora local, tienda, nombre y atributos del evento (config.eventAttributes), canal, dispositivo, país y consentimiento. Sesiones y usuarios distintos con sketches HLL para poder sumarlos entre filas. Partición event_date.",
+  bigquery: {
+    partitionBy: "event_date",
+    clusterBy: ["property_id", "event_name", "country"],
+    requirePartitionFilter: true
+  }
+}
+
+js {
+  const h = helpers;
+  const a = agg_helpers;
+  const eventAttrs = config.eventAttributes;
+}
+
+pre_operations {
+  ${when(incremental(), h.deleteWindow(self(), "event_date"))}
+}
+
+with events as (
+  select *
+  from ${ref(config.tables.fctEvents)}
+  where ${h.dateFilter("event_date", incremental())}
+    and event_name not in ${h.sqlList(config.aggEventsExcluded)}
+),
+
+${a.trafficCtes(ref, false)}
+
+select
+  e.event_date,                                                    -- DIM_GA4_DATE
+  e.event_hour,
+  e.property_id,
+  e.stream_id,                                                     -- DIM_GA4_SHOP
+  e.event_name,
+  ${eventAttrs.map((p) => `e.${p},\n  `).join("")}${a.channelColumns(false)},
+  e.has_consent,
+  count(*)                                                         as events,
+  sum(e.event_value)                                               as event_value,
+  -- Distintos exactos (válidos solo dentro de la fila) y sketches HLL
+  -- (sumables entre filas con hll_count.merge)
+  count(distinct e.session_id)                                     as sessions,
+  count(distinct e.pseudo_user_key)                                as users,
+  hll_count.init(e.session_id)                                     as sessions_hll,
+  hll_count.init(e.pseudo_user_key)                                as users_hll,
+  current_timestamp()                                              as loading_date
+from events e
+${a.channelJoins(ref, "e")}
+group by
+  event_date, event_hour, property_id, stream_id, event_name,
+  ${eventAttrs.map((p) => `${p}, `).join("")}${a.channelColumnNames(false).join(", ")},
+  has_consent

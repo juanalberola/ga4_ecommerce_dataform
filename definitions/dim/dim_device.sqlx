@@ -1,0 +1,41 @@
+config {
+  type: "incremental",
+  name: config.tables.dimDevice,
+  schema: config.schemas.dimDevice,
+  tags: config.tags.concat(["ga4_dim"]),
+  description: "Dispositivo: una fila por categoría / sistema operativo / navegador. Clave: device_key.",
+  uniqueKey: ["device_key"],
+  bigquery: {
+    clusterBy: ["category", "operating_system"]
+  }
+}
+
+js {
+  const h = helpers;
+}
+
+-- Incremental con MERGE por device_key (como DIM de geografía)
+with window_device as (
+  select
+    ${h.deviceKey("device.")} as device_key,
+    device.category,
+    device.operating_system,
+    device.web_info.browser,
+    min(event_date) as first_seen_date,
+    max(event_date) as last_seen_date
+  from ${ref(config.tables.events)}
+  where ${h.dateFilter("event_date", incremental())}
+  group by device_key, category, operating_system, browser
+)
+
+${incremental() ? `
+select
+  n.* except (first_seen_date, last_seen_date),
+  least(n.first_seen_date, coalesce(o.first_seen_date, n.first_seen_date)) as first_seen_date,
+  greatest(n.last_seen_date, coalesce(o.last_seen_date, n.last_seen_date)) as last_seen_date
+from window_device n
+left join ${self()} o
+  on o.device_key = n.device_key
+` : `
+select * from window_device
+`}

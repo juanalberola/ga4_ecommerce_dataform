@@ -1,0 +1,45 @@
+config {
+  type: "incremental",
+  name: config.tables.dimGeo,
+  schema: config.schemas.dimGeo,
+  tags: config.tags.concat(["ga4_dim"]),
+  description: "Geografía (struct geo de GA4): una fila por combinación continente / subcontinente / país / región / ciudad / metro. Clave: geo_key.",
+  uniqueKey: ["geo_key"],
+  bigquery: {
+    clusterBy: ["country"]
+  }
+}
+
+js {
+  const h = helpers;
+}
+
+-- Incremental con MERGE por geo_key: las combinaciones nuevas de la
+-- ventana se insertan y las existentes actualizan sus fechas.
+with window_geo as (
+  select
+    ${h.geoKey("geo.")} as geo_key,
+    geo.continent,
+    geo.sub_continent,
+    geo.country,
+    geo.region,
+    geo.city,
+    geo.metro,
+    min(event_date) as first_seen_date,
+    max(event_date) as last_seen_date
+  from ${ref(config.tables.events)}
+  where ${h.dateFilter("event_date", incremental())}
+  group by geo_key, continent, sub_continent, country, region, city, metro
+)
+
+${incremental() ? `
+select
+  n.* except (first_seen_date, last_seen_date),
+  least(n.first_seen_date, coalesce(o.first_seen_date, n.first_seen_date)) as first_seen_date,
+  greatest(n.last_seen_date, coalesce(o.last_seen_date, n.last_seen_date)) as last_seen_date
+from window_geo n
+left join ${self()} o
+  on o.geo_key = n.geo_key
+` : `
+select * from window_geo
+`}

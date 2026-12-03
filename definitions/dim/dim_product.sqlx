@@ -1,0 +1,83 @@
+config {
+  type: "incremental",
+  name: config.tables.dimProduct,
+  schema: config.schemas.dimProduct,
+  tags: config.tags.concat(["ga4_dim"]),
+  description: "Producto por tienda (property_id + item_id) con el valor más frecuente de cada atributo. Clave: product_key.",
+  uniqueKey: ["product_key"],
+  bigquery: {
+    clusterBy: ["property_id", "item_id"]
+  }
+}
+
+js {
+  const h = helpers;
+  const attrs = ["item_name", "item_brand", "item_variant", "item_category",
+    "item_category2", "item_category3", "item_category4", "item_category5"];
+  // Eventos cuyos atributos de producto son más fiables (se prefieren)
+  const reliableEvents = h.sqlList(["view_item", "add_to_cart", "purchase"]);
+}
+
+with items as (
+  select
+    property_id,
+    item_id,
+    event_name,
+    event_date as seen_date,
+    ${attrs.map((a) => `nullif(trim(${a}), '') as ${a}`).join(",\n    ")}
+  from ${ref(config.tables.eventItems)}
+  where ${h.dateFilter("event_date", incremental())}
+    and item_id is not null
+  union all
+  select
+    property_id,
+    item_id,
+    'purchase' as event_name,
+    transaction_date as seen_date,
+    ${attrs.map((a) => `nullif(trim(${a}), '') as ${a}`).join(",\n    ")}
+  from ${ref(config.tables.transactionItems)}
+  where ${h.dateFilter("transaction_date", incremental())}
+    and item_id is not null
+),
+
+-- Los 3 valores más frecuentes de cada atributo: en eventos fiables y en todos
+top_values as (
+  select
+    property_id,
+    item_id,
+    ${attrs.map((a) => `approx_top_count(if(event_name in ${reliableEvents}, ${a}, null), 3) as ${a}_top_reliable,
+    approx_top_count(${a}, 3) as ${a}_top_all`).join(",\n    ")},
+    min(seen_date) as first_seen_date,
+    max(seen_date) as last_seen_date
+  from items
+  group by property_id, item_id
+),
+
+window_products as (
+  select
+    ${h.productKey()} as product_key,
+    property_id,
+    item_id,
+    ${attrs.map((a) => `coalesce(
+      (select t.value from unnest(${a}_top_reliable) t where t.value is not null order by t.count desc limit 1),
+      (select t.value from unnest(${a}_top_all) t where t.value is not null order by t.count desc limit 1)
+    ) as ${a}`).join(",\n    ")},
+    first_seen_date,
+    last_seen_date
+  from top_values
+)
+
+${incremental() ? `
+select
+  n.product_key,
+  n.property_id,
+  n.item_id,
+  ${attrs.map((a) => `coalesce(n.${a}, o.${a}) as ${a}`).join(",\n  ")},
+  least(n.first_seen_date, coalesce(o.first_seen_date, n.first_seen_date)) as first_seen_date,
+  greatest(n.last_seen_date, coalesce(o.last_seen_date, n.last_seen_date)) as last_seen_date
+from window_products n
+left join ${self()} o
+  on o.product_key = n.product_key
+` : `
+select * from window_products
+`}

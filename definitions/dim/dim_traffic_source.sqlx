@@ -1,0 +1,63 @@
+config {
+  type: "table",
+  name: config.tables.dimTrafficSource,
+  schema: config.schemas.dimTrafficSource,
+  tags: config.tags.concat(["ga4_dim"]),
+  description: "Origen de tráfico según nuestra atribución: combinaciones de source / medium / campaña / grupo de canales vistas como origen de sesión o como last non-direct. Clave: channel_key (incluye property_id). Columnas con prefijo session_.",
+  bigquery: {
+    clusterBy: ["property_id", "session_default_channel_grouping"]
+  }
+}
+
+js {
+  const h = helpers;
+  const tsFields = ["source", "medium", "campaign", "campaign_id", "content",
+    "source_platform", "marketing_tactic", "default_channel_grouping"];
+  // Los dos papeles que apuntan a esta dimensión
+  const roles = ["session_source", "last_non_direct_traffic_source"];
+}
+
+with traffic_sources as (
+  ${roles.map((col) => `
+  select
+    property_id,
+    shop_name,
+    session_date,
+    struct(${tsFields.map((f) => `${col}.${f}`).join(", ")}) as ts
+  from ${ref(config.tables.sessions)}
+  where ${h.dateFilter("session_date", false)}`).join("\n  union all")}
+),
+
+combinations as (
+  select
+    ${h.channelKey("ts.")} as channel_key,
+    property_id,
+    shop_name,
+    any_value(ts) as tsv,   -- todos los campos de ts están en el group by
+    min(session_date) as first_seen_date,
+    max(session_date) as last_seen_date
+  from traffic_sources
+  group by
+    channel_key,
+    property_id,
+    shop_name,
+    ${tsFields.map((f) => `ts.${f}`).join(",\n    ")}
+)
+
+select
+  channel_key,
+  property_id,
+  shop_name,
+  ${tsFields.map((f) => `tsv.${f} as session_${f}`).join(",\n  ")},
+  -- Agrupación propia (includes/custom_channel_group.js)
+  ${custom_channel_group.customChannelGroupSql({
+    source: "tsv.source",
+    medium: "tsv.medium",
+    campaign: "tsv.campaign",
+    defaultChannel: "tsv.default_channel_grouping",
+    shopName: "shop_name",
+    propertyId: "property_id",
+  })} as session_custom_channel_group,
+  first_seen_date,
+  last_seen_date
+from combinations

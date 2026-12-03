@@ -1,0 +1,142 @@
+config {
+  type: "incremental",
+  name: config.tables.fctEvents,
+  schema: config.schemas.fctEvents,
+  tags: config.tags.concat(["ga4_fct"]),
+  description: "Hecho de eventos: una fila por evento, con claves hash a las dimensiones, los parámetros nativos más usados y los personalizados de config.customEventParams como columnas. Partición event_date.",
+  bigquery: {
+    partitionBy: "event_date",
+    clusterBy: ["property_id", "event_name"],
+    requirePartitionFilter: true
+  }
+}
+
+js {
+  const h = helpers;
+
+  // Parámetros nativos de GA4 que se sacan como columnas: [columna, expresión]
+  const nativeColumns = [
+    ["search_term", "e.event_params.search_term"],
+    ["item_list_id", "e.event_params.item_list_id"],
+    ["item_list_name", "e.event_params.item_list_name"],
+    ["content_type", "e.event_params.content_type"],
+    ["promotion_name", "e.event_params.promotion_name"],
+    ["creative_name", "e.event_params.creative_name"],
+    ["creative_slot", "e.event_params.creative_slot"],
+    ["link_url", "e.event_params.link_url"],
+    ["link_domain", "e.event_params.link_domain"],
+    ["link_text", "e.event_params.link_text"],
+    ["outbound", "e.event_params.outbound"],
+    ["form_id", "e.event_params.form_id"],
+    ["form_name", "e.event_params.form_name"],
+    ["method", "e.event_params.method"],
+    ["video_title", "e.event_params.video_title"],
+    ["video_percent", "e.event_params.video_percent"],
+    ["payment_type", "e.event_params.payment_type"],
+    ["shipping_tier", "e.event_params.shipping_tier"],
+    ["coupon", "e.event_params.coupon"],
+    ["content_group", "e.event_params.content_group"],
+  ];
+
+  // Columnas fijas del hecho (para detectar choques con los personalizados)
+  const fixedColumns = [
+    "event_id", "event_name", "property_id", "loading_date", "is_final", "event_date",
+    "stream_id", "session_id", "pseudo_user_key", "geo_key", "device_key", "page_key",
+    "session_channel_key", "lnd_channel_key", "ga4_channel_key", "transaction_id",
+    "item_id", "product_key", "event_timestamp_utc", "event_hour", "hit_number", "page_number",
+    "has_consent", "is_entrance", "is_exit", "is_measurement_protocol_hit",
+    "events", "entrances", "engagement_time_msec", "percent_scrolled", "event_value",
+    "purchase_revenue", "n_items",
+  ].concat(nativeColumns.map(([c]) => c));
+
+  // Personalizados como columnas sueltas (el de item_id va a la columna item_id)
+  const customColumns = config.customEventParams
+    .map((p) => p.name)
+    .filter((n) => n !== config.eventItemIdParam);
+  h.assertNoCollision(config.tables.fctEvents, fixedColumns, customColumns);
+
+  // item_id del evento: parámetro configurado, o el del array items si el
+  // evento tiene un único producto distinto (lee solo items.item_id)
+  const itemIdExpr = config.eventItemIdParam
+    ? `e.event_params_custom.${config.eventItemIdParam}`
+    : `(select any_value(i.item_id) from unnest(e.items) i having count(distinct i.item_id) = 1)`;
+}
+
+pre_operations {
+  ${when(incremental(), h.deleteWindow(self(), "event_date"))}
+}
+
+with events as (
+  select *
+  from ${ref(config.tables.events)}
+  where ${h.dateFilter("event_date", incremental())}
+),
+
+-- Claves de origen de tráfico de la sesión del evento
+sessions as (
+  select
+    session_id,
+    ${h.channelKey("session_source.")}                 as session_channel_key,
+    ${h.channelKey("last_non_direct_traffic_source.")} as lnd_channel_key,
+    ${h.ga4ChannelKey("session_traffic_source_last_click.")} as ga4_channel_key
+  from ${ref(config.tables.sessions)}
+  -- +2 días: sesiones que empezaron antes de la ventana
+  where ${incremental() ? `session_date >= ${h.windowStart(2)}` : h.dateFilter("session_date", false)}
+),
+
+-- Última página vista de cada sesión (marca de salida)
+exit_page_views as (
+  select event_id
+  from events
+  where event_name = 'page_view'
+    and session_id is not null
+  qualify row_number() over (
+    partition by session_id
+    order by time.event_timestamp_utc desc, session_info.hit_number desc
+  ) = 1
+)
+
+select
+  e.event_id,
+  e.event_name,
+  e.property_id,
+  current_timestamp()                                              as loading_date,
+  e.is_final,
+  e.event_date,                                                    -- DIM_GA4_DATE
+  e.stream_id,                                                     -- DIM_GA4_SHOP
+  e.session_id,                                                    -- FCT_GA4_SESSIONS
+  if(e.user_pseudo_id is null, null, ${h.pseudoUserKey("e.")})     as pseudo_user_key,     -- DIM_GA4_USER
+  ${h.geoKey("e.geo.")}                                            as geo_key,             -- DIM_GA4_GEO
+  ${h.deviceKey("e.device.")}                                      as device_key,          -- DIM_GA4_DEVICE
+  ${h.pageKeyOrNull("e.page.hostname", "e.page.path")}             as page_key,            -- DIM_GA4_PAGE
+  s.session_channel_key,                                           -- DIM_GA4_TRAFFIC_SOURCE (origen de sesión)
+  s.lnd_channel_key,                                               -- DIM_GA4_TRAFFIC_SOURCE (last non-direct)
+  s.ga4_channel_key,                                               -- DIM_GA4_TRAFFIC_SOURCE_GA4
+  e.ecommerce.transaction_id,                                      -- pedidos
+  ${itemIdExpr}                                                    as item_id,
+  ${h.productKey(itemIdExpr, "e.property_id")}                     as product_key,         -- DIM_GA4_PRODUCT
+  e.time.event_timestamp_utc,
+  ${h.localHour("e.time.event_timestamp_utc", "e.property_id")}    as event_hour,          -- hora local de la tienda
+  e.session_info.hit_number,
+  e.session_info.page_number,
+  e.user_pseudo_id is not null                                     as has_consent,
+  coalesce(e.event_params.entrances = 1, false)                    as is_entrance,
+  x.event_id is not null                                           as is_exit,
+  e.is_measurement_protocol_hit,
+  -- Parámetros nativos
+  ${nativeColumns.map(([c, expr]) => `${expr} as ${c}`).join(",\n  ")},
+  -- Métricas
+  1                                                                as events,
+  coalesce(e.event_params.entrances, 0)                            as entrances,
+  e.event_params.engagement_time_msec,
+  e.event_params.percent_scrolled,
+  e.event_params.value                                             as event_value,
+  e.ecommerce.purchase_revenue,
+  (select count(i.item_id) from unnest(e.items) i)                 as n_items   -- cuenta un solo campo (no lee todo el array)
+  -- Parámetros personalizados (config.customEventParams)
+  ${h.flattenColumns("e.event_params_custom", customColumns)}
+from events e
+left join sessions s
+  on s.session_id = e.session_id
+left join exit_page_views x
+  on x.event_id = e.event_id

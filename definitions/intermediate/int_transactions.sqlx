@@ -1,0 +1,156 @@
+config {
+  type: "incremental",
+  name: config.tables.transactions,
+  schema: config.schemas.transactions,
+  tags: config.tags.concat(["ga4_intermediate"]),
+  description: "Pedidos GA4: una fila por evento purchase deduplicado por transaction_id, con totales de items y acumulados del cliente (user_id). Incluye las compras sin consentimiento (sin user_pseudo_id ni sesión).",
+  bigquery: {
+    partitionBy: "transaction_date",
+    clusterBy: ["property_id", "transaction_id"],
+    requirePartitionFilter: true
+  }
+}
+
+js {
+  const h = helpers;
+}
+
+pre_operations {
+  ${when(incremental(), h.deleteWindow(self(), "transaction_date"))}
+}
+
+-- =====================================================================
+-- 1. Eventos purchase de la ventana (o desde start_date)
+-- =====================================================================
+with purchases as (
+  select
+    event_date as transaction_date,
+    is_final,
+    ecommerce.transaction_id as transaction_id,
+    -- Distingue el mismo transaction_id en propiedades / streams distintos
+    concat(property_id, stream_id, ecommerce.transaction_id) as transaction_id_pr_st,
+    event_id,
+    user_pseudo_id,       -- NULL en compras sin consentimiento
+    user_id,
+    user_id as uid,
+    session_id,           -- NULL en compras sin consentimiento
+    property_id,
+    shop_name,
+    stream_id,
+    platform,
+    time,
+    event_params.currency,
+    event_params.coupon,
+    struct(
+      ecommerce.total_item_quantity,
+      ecommerce.purchase_revenue_in_usd,
+      ecommerce.purchase_revenue,
+      ecommerce.shipping_value_in_usd,
+      ecommerce.shipping_value,
+      ecommerce.tax_value_in_usd,
+      ecommerce.tax_value,
+      ecommerce.unique_items,
+      ecommerce.refund_value_in_usd,
+      ecommerce.refund_value
+    ) as ecommerce,
+    items,
+    -- Totales calculados a partir del array de items
+    struct(
+      (select sum(i.quantity) from unnest(items) i) as quantity,
+      (select sum(i.item_revenue) from unnest(items) i) as item_revenue,
+      (select sum(i.item_revenue_in_usd) from unnest(items) i) as item_revenue_in_usd,
+      (select countif(i.coupon is not null and i.coupon != '(not set)') from unnest(items) i) as coupons,
+      (select count(distinct if(i.coupon = '(not set)', null, i.coupon)) from unnest(items) i) as unique_coupons
+    ) as item_totals
+  from ${ref(config.tables.events)}
+  where ${h.dateFilter("event_date", incremental())}
+    and event_name = 'purchase'
+),
+
+-- =====================================================================
+-- 2. Deduplicación: el primer purchase de cada transacción
+--    (sin transaction_id, cada evento es su propia transacción)
+-- =====================================================================
+dedup as (
+  select
+    *,
+    row_number() over (
+      partition by coalesce(transaction_id_pr_st, cast(event_id as string))
+      order by time.event_timestamp
+    ) as duplicate_count
+  from purchases
+  qualify duplicate_count = 1
+),
+
+-- =====================================================================
+-- 3. Acumulados por cliente (property_id + user_id). En incremental la
+--    historia anterior a la ventana se lee de esta misma tabla.
+-- =====================================================================
+purchase_timeline as (
+  select
+    event_id,
+    property_id,
+    uid,
+    time.event_timestamp,
+    time.event_timestamp_utc,
+    ecommerce.purchase_revenue,
+    ecommerce.purchase_revenue_in_usd,
+    ecommerce.total_item_quantity,
+    true as is_current
+  from dedup
+  where uid is not null
+  ${when(incremental(), `
+  union all
+  select
+    event_id,
+    property_id,
+    uid,
+    time.event_timestamp,
+    time.event_timestamp_utc,
+    ecommerce.purchase_revenue,
+    ecommerce.purchase_revenue_in_usd,
+    ecommerce.total_item_quantity,
+    false as is_current
+  from ${self()}
+  where uid is not null
+    and transaction_date >= ${h.startDateSql()}
+    and transaction_date < ${h.windowStart()}`)}
+),
+
+running as (
+  select
+    event_id,
+    is_current,
+    struct(
+      row_number() over customer as transactions,
+      sum(purchase_revenue) over customer as purchase_revenue,
+      sum(purchase_revenue_in_usd) over customer as purchase_revenue_in_usd,
+      sum(total_item_quantity) over customer as total_item_quantity,
+      timestamp_diff(event_timestamp_utc, lag(event_timestamp_utc) over customer, second) as seconds_since_previous_purchase,
+      timestamp_diff(lead(event_timestamp_utc) over customer, event_timestamp_utc, second) as seconds_to_next_purchase
+    ) as running_totals
+  from purchase_timeline
+  window customer as (
+    partition by property_id, uid
+    order by event_timestamp, event_id
+  )
+)
+
+-- =====================================================================
+-- 4. Salida
+-- =====================================================================
+select
+  current_timestamp() as loading_date,
+  d.* except (duplicate_count),
+  d.duplicate_count > 1 as is_duplicate,
+  r.running_totals,
+  -- Totales netos de items (cabecera)
+  struct(
+    d.item_totals.quantity as quantity,
+    d.item_totals.item_revenue_in_usd as item_revenue_in_usd,
+    d.item_totals.item_revenue as item_revenue
+  ) as net_item_totals
+from dedup d
+left join running r
+  on  r.event_id = d.event_id
+  and r.is_current

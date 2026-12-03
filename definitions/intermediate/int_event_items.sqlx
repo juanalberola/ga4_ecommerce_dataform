@@ -1,0 +1,52 @@
+config {
+  type: "incremental",
+  name: config.tables.eventItems,
+  schema: config.schemas.eventItems,
+  tags: config.tags.concat(["ga4_intermediate"]),
+  description: "Items de los eventos de ecommerce (config.ecommerceEvents): una fila por item de cada evento (vistas de producto, listas, carrito, checkout…). Las compras van por INT_GA4_TRANSACTION_ITEMS.",
+  bigquery: {
+    partitionBy: "event_date",
+    clusterBy: ["property_id", "item_id"],
+    requirePartitionFilter: true
+  }
+}
+
+js {
+  const h = helpers;
+  const itemParams = h.paramsStruct("item.item_params", config.itemParams);
+  // Atributos de página del evento (config.pageAttributes)
+  const pageAttrs = config.pageAttributes.length
+    ? `struct(${config.pageAttributes.map((a) => `e.event_params_custom.${a}`).join(", ")})`
+    : null;
+}
+
+pre_operations {
+  ${when(incremental(), h.deleteWindow(self(), "event_date"))}
+}
+
+select
+  current_timestamp() as loading_date,
+  ${h.hashKey(["e.event_id", "item_index"])} as event_item_key,
+  e.event_name,
+  e.event_date,
+  e.is_final,
+  e.ecommerce.transaction_id,
+  e.event_id,
+  e.user_pseudo_id,
+  e.user_id,
+  e.session_id,
+  e.stream_id,
+  e.property_id,
+  e.shop_name,
+  e.platform,
+  e.time,
+  e.page,
+  item.item_id,
+  item.* except (item_id, item_params),
+  item_index
+  ${h.optionalColumn(pageAttrs, "page_attributes")}
+  ${h.optionalColumn(itemParams, "item_params")}
+from ${ref(config.tables.events)} e,
+  unnest(e.items) as item with offset as item_index
+where ${h.dateFilter("e.event_date", incremental())}
+  and e.event_name in ${h.sqlList(config.ecommerceEvents)}

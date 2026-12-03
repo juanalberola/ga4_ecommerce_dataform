@@ -1,0 +1,67 @@
+config {
+  type: "incremental",
+  name: config.tables.aggSessionsHourly,
+  schema: config.schemas.aggSessionsHourly,
+  tags: config.tags.concat(["ga4_agg"]),
+  description: "Sesiones por hora local, tienda, canal (origen de sesión, last non-direct y GA4), dispositivo, país y usuario nuevo, con métricas de embudo. Sin sesiones de depuración. Partición session_date.",
+  bigquery: {
+    partitionBy: "session_date",
+    clusterBy: ["property_id", "lnd_default_channel_grouping", "country", "lnd_campaign"],
+    requirePartitionFilter: true
+  }
+}
+
+js {
+  const h = helpers;
+  const a = agg_helpers;
+}
+
+pre_operations {
+  ${when(incremental(), h.deleteWindow(self(), "session_date"))}
+}
+
+with sessions as (
+  select *
+  from ${ref(config.tables.fctSessions)}
+  where ${h.dateFilter("session_date", incremental())}
+    and not coalesce(is_debug_session, false)
+),
+
+${a.trafficCtes(ref, true)}
+
+select
+  s.session_date,                                                  -- DIM_GA4_DATE
+  s.session_start_hour,
+  s.property_id,
+  s.stream_id,                                                     -- DIM_GA4_SHOP
+  ${a.channelColumns(true)},
+  s.is_new_user,
+  sum(s.sessions)                                                  as sessions,
+  sum(s.engaged_sessions)                                          as engaged_sessions,
+  sum(s.session_duration_s)                                        as session_duration_s,
+  sum(s.engagement_time_msec)                                      as engagement_time_msec,
+  sum(s.events)                                                    as events,
+  sum(s.page_views)                                                as page_views,
+  sum(s.list_views)                                                as list_views,
+  sum(s.product_views)                                             as product_views,
+  sum(s.add_to_carts)                                              as add_to_carts,
+  sum(s.begin_checkouts)                                           as begin_checkouts,
+  sum(s.shipping_infos)                                            as shipping_infos,
+  sum(s.payment_infos)                                             as payment_infos,
+  -- Sesiones que llegan a cada paso del embudo
+  countif(s.list_views > 0)                                        as sessions_with_list_view,
+  countif(s.product_views > 0)                                     as sessions_with_product_view,
+  countif(s.add_to_carts > 0)                                      as sessions_with_add_to_cart,
+  countif(s.begin_checkouts > 0)                                   as sessions_with_begin_checkout,
+  countif(s.shipping_infos > 0)                                    as sessions_with_shipping_info,
+  countif(s.payment_infos > 0)                                     as sessions_with_payment_info,
+  countif(s.purchases > 0)                                         as sessions_with_purchase,
+  sum(s.purchases)                                                 as purchases,
+  sum(s.purchase_revenue)                                          as purchase_revenue,
+  current_timestamp()                                              as loading_date
+from sessions s
+${a.channelJoins(ref, "s")}
+group by
+  session_date, session_start_hour, property_id, stream_id,
+  ${a.channelColumnNames(true).join(", ")},
+  is_new_user

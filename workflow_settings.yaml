@@ -1,0 +1,28 @@
+# =====================================================================
+# Ajustes del proyecto Dataform (modelo en estrella sobre el export de
+# GA4 a BigQuery).
+#
+# Aquí solo va lo que Dataform necesita para compilar y lo que conviene
+# poder cambiar desde la línea de comandos con --vars. El resto de la
+# configuración (propiedades GA4, parámetros personalizados, prefijos de
+# tablas…) está en includes/config.js.
+# =====================================================================
+
+# Proyecto, ubicación y dataset de destino por defecto
+defaultProject: my-gcp-project
+defaultLocation: EU
+defaultDataset: ga4_dw
+defaultAssertionDataset: ga4_dw_assertions
+
+dataformCoreVersion: 3.2.0
+
+# Variables que se pueden sobrescribir al ejecutar, p. ej.:
+#   dataform run --vars=incremental_days=5
+vars:
+  # Fecha mínima (YYYYMMDD) que se carga desde el export de GA4
+  start_date: "20250101"
+  # Días que se reprocesan en cada ejecución incremental (ventana).
+  # GA4 puede seguir modificando las tablas diarias hasta 72 h después.
+  incremental_days: "3"
+  # Días de historia para el last non-direct (GA4 usa 90)
+  lookback_days: "90"

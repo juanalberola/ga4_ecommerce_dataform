@@ -1,0 +1,99 @@
+config {
+  type: "incremental",
+  name: config.tables.fctTransactionItems,
+  schema: config.schemas.fctTransactionItems,
+  tags: config.tags.concat(["ga4_fct"]),
+  description: "Hecho de líneas de pedido: una fila por item de cada pedido, con las claves del pedido (usuario, geo, dispositivo, canal) y la del producto. Partición transaction_date.",
+  bigquery: {
+    partitionBy: "transaction_date",
+    clusterBy: ["property_id", "item_id"],
+    requirePartitionFilter: true
+  }
+}
+
+js {
+  const h = helpers;
+  const fixedColumns = [
+    "transaction_line_key", "transaction_key", "transaction_id", "line_number", "event_id",
+    "property_id", "loading_date", "transaction_date", "stream_id", "session_id", "item_id",
+    "product_key", "pseudo_user_key", "geo_key", "device_key", "session_channel_key",
+    "lnd_channel_key", "ga4_channel_key", "transaction_hour", "has_consent", "item_variant",
+    "coupon", "affiliation", "item_list_id", "item_list_name", "list_position", "promotion_id",
+    "promotion_name", "creative_name", "creative_slot", "location_id", "quantity", "price",
+    "item_revenue", "item_refund", "net_item_revenue", "net_quantity",
+  ];
+  const itemParamColumns = config.itemParams.map((p) => p.name);
+  h.assertNoCollision(config.tables.fctTransactionItems, fixedColumns, itemParamColumns);
+  const transactionKey = (p) => h.hashKey([`${p}property_id`, `coalesce(${p}transaction_id, cast(${p}event_id as string))`]);
+}
+
+pre_operations {
+  ${when(incremental(), h.deleteWindow(self(), "transaction_date"))}
+}
+
+with lines as (
+  select *
+  from ${ref(config.tables.transactionItems)}
+  where ${h.dateFilter("transaction_date", incremental())}
+),
+
+-- Claves del pedido (misma ventana)
+transactions as (
+  select
+    transaction_key,
+    pseudo_user_key,
+    geo_key,
+    device_key,
+    session_channel_key,
+    lnd_channel_key,
+    ga4_channel_key,
+    transaction_hour,
+    has_consent
+  from ${ref(config.tables.fctTransactions)}
+  where ${h.dateFilter("transaction_date", incremental())}
+)
+
+select
+  l.transaction_line_key,
+  ${transactionKey("l.")}                                          as transaction_key,     -- FCT_GA4_TRANSACTIONS
+  l.transaction_id,
+  l.line_number,
+  l.event_id,
+  l.property_id,
+  current_timestamp()                                              as loading_date,
+  l.transaction_date,                                              -- DIM_GA4_DATE
+  l.stream_id,                                                     -- DIM_GA4_SHOP
+  l.session_id,                                                    -- FCT_GA4_SESSIONS
+  l.item_id,
+  ${h.productKey("l.item_id", "l.property_id")}                    as product_key,         -- DIM_GA4_PRODUCT
+  t.pseudo_user_key,                                               -- DIM_GA4_USER
+  t.geo_key,                                                       -- DIM_GA4_GEO
+  t.device_key,                                                    -- DIM_GA4_DEVICE
+  t.session_channel_key,                                           -- DIM_GA4_TRAFFIC_SOURCE (origen de sesión)
+  t.lnd_channel_key,                                               -- DIM_GA4_TRAFFIC_SOURCE (last non-direct)
+  t.ga4_channel_key,                                               -- DIM_GA4_TRAFFIC_SOURCE_GA4
+  t.transaction_hour,
+  t.has_consent,
+  l.item_variant,
+  l.coupon,
+  l.affiliation,
+  l.item_list_id,
+  l.item_list_name,
+  safe_cast(l.item_list_index as int64)                            as list_position,
+  l.promotion_id,
+  l.promotion_name,
+  l.creative_name,
+  l.creative_slot,
+  l.location_id,
+  -- Métricas
+  l.quantity,
+  l.price,
+  l.item_revenue,
+  l.item_refund,
+  l.net_item_totals.item_revenue                                   as net_item_revenue,
+  l.net_item_totals.quantity                                       as net_quantity
+  -- Parámetros de item (config.itemParams)
+  ${h.flattenColumns("l.item_params", itemParamColumns)}
+from lines l
+left join transactions t
+  on t.transaction_key = ${transactionKey("l.")}

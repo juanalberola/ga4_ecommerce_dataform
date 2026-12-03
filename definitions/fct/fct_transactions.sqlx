@@ -1,0 +1,93 @@
+config {
+  type: "incremental",
+  name: config.tables.fctTransactions,
+  schema: config.schemas.fctTransactions,
+  tags: config.tags.concat(["ga4_fct"]),
+  description: "Hecho de pedidos: una fila por pedido deduplicado. Las compras sin consentimiento no tienen sesión ni canal, pero sí geografía y dispositivo (del evento purchase). Partición transaction_date.",
+  bigquery: {
+    partitionBy: "transaction_date",
+    clusterBy: ["property_id", "transaction_id"],
+    requirePartitionFilter: true
+  }
+}
+
+js {
+  const h = helpers;
+}
+
+pre_operations {
+  ${when(incremental(), h.deleteWindow(self(), "transaction_date"))}
+}
+
+with transactions as (
+  select *
+  from ${ref(config.tables.transactions)}
+  where ${h.dateFilter("transaction_date", incremental())}
+    and not is_duplicate
+),
+
+-- Geografía y dispositivo del evento purchase (también sin consentimiento)
+purchase_events as (
+  select
+    event_id,
+    ${h.geoKey("geo.")}       as geo_key,
+    ${h.deviceKey("device.")} as device_key
+  from ${ref(config.tables.events)}
+  where ${h.dateFilter("event_date", incremental())}
+    and event_name = 'purchase'
+),
+
+-- Claves de origen de tráfico de la sesión del pedido
+sessions as (
+  select
+    session_id,
+    ${h.channelKey("session_source.")}                 as session_channel_key,
+    ${h.channelKey("last_non_direct_traffic_source.")} as lnd_channel_key,
+    ${h.ga4ChannelKey("session_traffic_source_last_click.")} as ga4_channel_key
+  from ${ref(config.tables.sessions)}
+  where ${incremental() ? `session_date >= ${h.windowStart(2)}` : h.dateFilter("session_date", false)}
+)
+
+select
+  ${h.hashKey(["t.property_id", "coalesce(t.transaction_id, cast(t.event_id as string))"])} as transaction_key,
+  t.transaction_id,
+  t.event_id,                                                      -- FCT_GA4_EVENTS
+  t.property_id,
+  current_timestamp()                                              as loading_date,
+  t.is_final,
+  t.transaction_date,                                              -- DIM_GA4_DATE
+  t.stream_id,                                                     -- DIM_GA4_SHOP
+  t.session_id,                                                    -- FCT_GA4_SESSIONS (NULL sin consentimiento)
+  if(t.user_pseudo_id is null, null, ${h.pseudoUserKey("t.")})     as pseudo_user_key,     -- DIM_GA4_USER
+  t.user_id,                                                       -- cliente identificado (degenerada)
+  e.geo_key,                                                       -- DIM_GA4_GEO
+  e.device_key,                                                    -- DIM_GA4_DEVICE
+  s.session_channel_key,                                           -- DIM_GA4_TRAFFIC_SOURCE (origen de sesión)
+  s.lnd_channel_key,                                               -- DIM_GA4_TRAFFIC_SOURCE (last non-direct)
+  s.ga4_channel_key,                                               -- DIM_GA4_TRAFFIC_SOURCE_GA4
+  t.time.event_timestamp_utc                                       as transaction_timestamp_utc,
+  ${h.localHour("t.time.event_timestamp_utc", "t.property_id")}    as transaction_hour,    -- hora local de la tienda
+  t.user_pseudo_id is not null                                     as has_consent,
+  t.currency,
+  t.coupon,
+  -- Historial del cliente (solo con user_id)
+  if(t.user_id is null, null, t.running_totals.transactions)       as purchase_number,
+  if(t.user_id is null, null, t.running_totals.transactions = 1)   as is_first_purchase,
+  if(t.user_id is null, null, t.running_totals.seconds_since_previous_purchase) as seconds_since_previous_purchase,
+  -- Métricas
+  1                                                                as transactions,
+  t.ecommerce.purchase_revenue,
+  t.ecommerce.tax_value,
+  t.ecommerce.shipping_value,
+  t.ecommerce.refund_value,
+  t.ecommerce.total_item_quantity,
+  t.ecommerce.unique_items,
+  t.item_totals.item_revenue,
+  t.net_item_totals.item_revenue                                   as net_item_revenue,
+  t.net_item_totals.quantity                                       as net_quantity,
+  if(t.user_id is null, null, t.running_totals.purchase_revenue)   as customer_cumulative_revenue
+from transactions t
+left join purchase_events e
+  on e.event_id = t.event_id
+left join sessions s
+  on s.session_id = t.session_id
